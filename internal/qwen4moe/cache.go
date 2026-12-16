@@ -38,13 +38,14 @@ type layerCache struct {
 	compBlocks   int
 
 	// PLE (Engram) state (optional, present on layers listed in ple_layer_ids).
-	hasPLE         bool
-	pleTokenHist   *mlx.Array // [B, ngramSize-1] int64
-	pleConvHist    *mlx.Array // [B, (pleConvKernel-1)*ngramSize, hcCount*hiddenSize]
-	pleTokenWidth  int
-	pleConvWidth   int
+	hasPLE          bool
+	pleTokenHist    *mlx.Array // [B, ngramSize-1] int64 (GPU fallback path)
+	pleTokenHistCPU []int64    // [B * (ngramSize-1)] int64 (zero-stall host PLE path)
+	pleConvHist     *mlx.Array // [B, (pleConvKernel-1)*ngramSize, hcCount*hiddenSize]
+	pleTokenWidth   int
+	pleConvWidth    int
 	pleConvChannels int
-	pleEOSTokenID  int64
+	pleEOSTokenID   int64
 }
 
 var (
@@ -98,6 +99,7 @@ func (c *layerCache) Reset() {
 	c.compIdxKeys = nil
 	c.compBlocks = 0
 	c.pleTokenHist = nil
+	c.pleTokenHistCPU = nil
 	c.pleConvHist = nil
 }
 
@@ -196,7 +198,7 @@ func (c *layerCache) updateMainKV(k, v *mlx.Array) (*mlx.Array, *mlx.Array) {
 
 // updateIndexer stores raw indexer keys and 3-axis positions, and lazily builds
 // compressed block keys only once total length exceeds cfg.IndexerBudget.
-func (c *layerCache) updateIndexer(rawK, positions *mlx.Array, indexer *attentionIndexer, cfg *Config) *mlx.Array {
+func (c *layerCache) updateIndexer(rawK, positions *mlx.Array, indexer *attentionIndexer, rc *ropeConstants, cfg *Config) *mlx.Array {
 	prev := c.rawIdxOffset
 	kLen := prev
 	pLen := prev
@@ -216,7 +218,7 @@ func (c *layerCache) updateIndexer(rawK, positions *mlx.Array, indexer *attentio
 		ps := allPos.Shape()
 		newRawK := mlx.Slice(allK, []int{0, 0, fromTok, 0}, []int{ks[0], ks[1], toTok, ks[3]}, []int{1, 1, 1, 1})
 		newPos := mlx.Slice(allPos, []int{0, 0, fromTok, 0}, []int{ps[0], ps[1], toTok, ps[3]}, []int{1, 1, 1, 1})
-		compressed := qsaCompressedKeys(newRawK, newPos, indexer, cfg)
+		compressed := qsaCompressedKeys(newRawK, newPos, indexer, rc, cfg)
 		compLen := c.compBlocks
 		c.compIdxKeys = appendSeqAxis2(&c.compIdxKeys, &compLen, compressed)
 		c.compBlocks = wantBlocks
@@ -229,6 +231,34 @@ func (c *layerCache) updateIndexer(rawK, positions *mlx.Array, indexer *attentio
 }
 
 // PLE history helpers ---------------------------------------------------------
+
+func (c *layerCache) getPLETokenHistoryCPU(B int) []int64 {
+	need := B * c.pleTokenWidth
+	if len(c.pleTokenHistCPU) == need {
+		return c.pleTokenHistCPU
+	}
+	hist := make([]int64, need)
+	for i := range hist {
+		hist[i] = c.pleEOSTokenID
+	}
+	c.pleTokenHistCPU = hist
+	return hist
+}
+
+func (c *layerCache) putPLEConvHistory(convInput *mlx.Array) {
+	if c.pleConvWidth <= 0 {
+		return
+	}
+	B := convInput.Shape()[0]
+	prev := c.getPLEConvHistory(B, convInput.Dtype())
+	joined := mustConcatAxis([]*mlx.Array{prev, convInput}, 1)
+	total := joined.Shape()[1]
+	tail := mlx.Slice(joined, []int{0, total - c.pleConvWidth, 0}, []int{B, total, c.pleConvChannels}, []int{1, 1, 1})
+	if convInput.Shape()[1] > 1 {
+		tail = mlx.Contiguous(tail, false)
+	}
+	c.pleConvHist = tail
+}
 
 func (c *layerCache) getPLETokenHistory(B int) *mlx.Array {
 	if c.pleTokenHist != nil {

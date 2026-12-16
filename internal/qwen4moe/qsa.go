@@ -1,21 +1,78 @@
 package qwen4moe
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/tmc/mlx-go/mlx"
+	mlxcompile "github.com/tmc/mlx-go/mlx/compile"
 	"github.com/tmc/mlx-go/mlx/fast"
 )
 
+var (
+	qsaCompileOnce sync.Once
+	qsaOutGateComp *mlxcompile.Compiled
+)
+
+func getCompiledQSAOutGate() *mlxcompile.Compiled {
+	qsaCompileOnce.Do(func() {
+		qsaOutGateComp = mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
+			out, gate := in[0], in[1]
+			return []*mlx.Array{mlx.Multiply(out, mlx.Sigmoid(gate))}, nil
+		}, mlxcompile.WithShapeless(true))
+	})
+	return qsaOutGateComp
+}
+
+// ropeConstants holds load-time precomputed MRoPE selector and inverse frequencies
+// so every decode token avoids math.Pow and host-to-GPU uploads.
+type ropeConstants struct {
+	invFreq  *mlx.Array // [1, 1, 1, half] float32
+	selector *mlx.Array // [half] int32
+}
+
+func newRopeConstants(cfg *Config) *ropeConstants {
+	half := int(cfg.RopeDim) / 2
+	selector := make([]int32, half)
+	sections := cfg.RopeParameters.MRoPESection
+	if len(sections) == 3 && cfg.RopeParameters.MRoPEInterleaved {
+		for ch := int32(1); ch <= 2; ch++ {
+			limit := int(sections[ch]) * 3
+			if limit > half {
+				limit = half
+			}
+			for i := int(ch); i < limit; i += 3 {
+				selector[i] = ch
+			}
+		}
+	}
+	invFreq := make([]float32, half)
+	theta := float64(cfg.RopeParameters.RopeTheta)
+	ropeDimF := float64(cfg.RopeDim)
+	for i := range invFreq {
+		invFreq[i] = float32(1.0 / math.Pow(theta, float64(2*i)/ropeDimF))
+	}
+	return &ropeConstants{
+		invFreq:  mustFromSliceFloat32(invFreq, 1, 1, 1, half),
+		selector: mustFromSliceInt32(selector, half),
+	}
+}
+
 type fullAttention struct {
-	qProj   *linearLayer
-	kProj   *linearLayer
-	vProj   *linearLayer
-	oProj   *linearLayer
-	qNorm   *zeroCenteredRMSNorm
-	kNorm   *zeroCenteredRMSNorm
-	indexer *attentionIndexer
+	packedQKV *packedLinear // fused q_proj + k_proj + v_proj when compatible
+	qProj     *linearLayer
+	kProj     *linearLayer
+	vProj     *linearLayer
+	oProj     *linearLayer
+	qNorm     *zeroCenteredRMSNorm
+	kNorm     *zeroCenteredRMSNorm
+	indexer   *attentionIndexer
+
+	// Precomputed constants for sparse indexer scoring.
+	zeroF32    *mlx.Array
+	invSqrtIdx *mlx.Array
 }
 
 type attentionIndexer struct {
@@ -64,35 +121,52 @@ func loadFullAttention(cfg *Config, tensors map[string]*mlx.Array, prefix string
 		return nil, err
 	}
 
-	return &fullAttention{
-		qProj: qProj,
-		kProj: kProj,
-		vProj: vProj,
-		oProj: oProj,
-		qNorm: qNorm,
-		kNorm: kNorm,
+	fa := &fullAttention{
+		oProj:      oProj,
+		qNorm:      qNorm,
+		kNorm:      kNorm,
+		zeroF32:    mustScalarFloat32(0),
+		invSqrtIdx: mustScalarFloat32(float32(1.0 / math.Sqrt(float64(cfg.IndexerHeadDim)))),
 		indexer: &attentionIndexer{
 			qkProj: idxQK,
 			qNorm:  idxQNorm,
 			kNorm:  idxKNorm,
 		},
-	}, nil
+	}
+	if packed := packLinears(qProj, kProj, vProj); packed != nil {
+		fa.packedQKV = packed
+	} else {
+		fa.qProj = qProj
+		fa.kProj = kProj
+		fa.vProj = vProj
+	}
+	return fa, nil
 }
 
-func (a *fullAttention) Forward(x *mlx.Array, cache *layerCache, rope ropeTables, offset int, cfg *Config) *mlx.Array {
+func (a *fullAttention) Forward(ctx context.Context, x *mlx.Array, cache *layerCache, rope ropeTables, offset int, cfg *Config) *mlx.Array {
 	s := x.Shape()
 	B, L := s[0], s[1]
 	nHeads := int(cfg.NumAttentionHeads)
 	nKV := int(cfg.NumKeyValueHeads)
 	headDim := int(cfg.HeadDim)
 
-	qg := mlx.Reshape(a.qProj.Forward(x), B, L, nHeads, headDim*2)
+	var qRaw, kRaw, vRaw *mlx.Array
+	if a.packedQKV != nil {
+		parts := a.packedQKV.ForwardSplit(x)
+		qRaw, kRaw, vRaw = parts[0], parts[1], parts[2]
+	} else {
+		qRaw = a.qProj.Forward(x)
+		kRaw = a.kProj.Forward(x)
+		vRaw = a.vProj.Forward(x)
+	}
+
+	qg := mlx.Reshape(qRaw, B, L, nHeads, headDim*2)
 	q := mlx.Slice(qg, []int{0, 0, 0, 0}, []int{B, L, nHeads, headDim}, []int{1, 1, 1, 1})
 	gate := mlx.Slice(qg, []int{0, 0, 0, headDim}, []int{B, L, nHeads, headDim * 2}, []int{1, 1, 1, 1})
 	gate = mlx.Reshape(gate, B, L, nHeads*headDim)
 
-	k := mlx.Reshape(a.kProj.Forward(x), B, L, nKV, headDim)
-	v := mlx.Reshape(a.vProj.Forward(x), B, L, nKV, headDim)
+	k := mlx.Reshape(kRaw, B, L, nKV, headDim)
+	v := mlx.Reshape(vRaw, B, L, nKV, headDim)
 
 	q = a.qNorm.Forward(q)
 	k = a.kNorm.Forward(k)
@@ -110,7 +184,7 @@ func (a *fullAttention) Forward(x *mlx.Array, cache *layerCache, rope ropeTables
 	var compressedIndexK *mlx.Array
 	if cache != nil {
 		kHist, vHist = cache.updateMainKV(k, v)
-		compressedIndexK = cache.updateIndexer(rawIndexK, rope.positions, a.indexer, cfg)
+		compressedIndexK = cache.updateIndexer(rawIndexK, rope.positions, a.indexer, rope.rc, cfg)
 	}
 
 	keyLen := kHist.Shape()[2]
@@ -131,17 +205,19 @@ func (a *fullAttention) Forward(x *mlx.Array, cache *layerCache, rope ropeTables
 			mlx.Astype(indexQ, mlx.Float32),
 			mlx.TransposeAxes(mlx.Astype(compressedIndexK, mlx.Float32), 0, 1, 3, 2),
 		)
-		zeroF32 := mustScalarFloat32(0)
-		reluScores := mlx.Maximum(scores, zeroF32)
-		invSqrtIdx := mustScalarFloat32(float32(1.0 / math.Sqrt(float64(cfg.IndexerHeadDim))))
-		scores = mlx.Multiply(mlx.SumAxis(reluScores, 1, false), invSqrtIdx)
+		reluScores := mlx.Maximum(scores, a.zeroF32)
+		scores = mlx.Multiply(mlx.SumAxis(reluScores, 1, false), a.invSqrtIdx)
 
 		blocks, queryEnds := qsaLogicalBlocks(scores, B, L, offset, keyLen, cfg)
 		out = qsaSparseAttention(q, kHist, vHist, blocks, queryEnds, int(cfg.IndexerCompressRatio), cfg.Scale)
 	}
 
 	out = mlx.Reshape(mlx.TransposeAxes(out, 0, 2, 1, 3), B, L, nHeads*headDim)
-	out = mlx.Multiply(out, mlx.Sigmoid(gate))
+	if res, err := getCompiledQSAOutGate().Compute(ctx, out, gate); err == nil && len(res) == 1 {
+		out = res[0]
+	} else {
+		out = mlx.Multiply(out, mlx.Sigmoid(gate))
+	}
 	return a.oProj.Forward(out)
 }
 
@@ -172,51 +248,52 @@ func (a *attentionIndexer) Forward(x, cos, sin *mlx.Array, cfg *Config) (*mlx.Ar
 // Partial interleaved MRoPE ---------------------------------------------------
 
 type ropeTables struct {
+	rc        *ropeConstants
 	positions *mlx.Array // [B, 1, L, 3] int32
 	cos, sin  *mlx.Array // [B, 1, L, ropeDim] activation dtype
 }
 
-func newRopeTables(cfg *Config, B, L, offset int, dtype mlx.Dtype) ropeTables {
-	pos := make([]int32, B*L*3)
-	for b := 0; b < B; b++ {
-		for i := 0; i < L; i++ {
-			p := int32(offset + i)
-			base := (b*L + i) * 3
-			pos[base] = p
-			pos[base+1] = p
-			pos[base+2] = p
-		}
+func newRopeTables(rc *ropeConstants, cfg *Config, B, L, offset int, dtype mlx.Dtype) ropeTables {
+	// Text-only fast path: all 3 MRoPE channels equal offset+i, so we compute
+	// angles directly from a 1D range [offset..offset+L) without TakeAxis!
+	var pos1D *mlx.Array
+	if L == 1 {
+		pos1D = mlx.Reshape(mustScalarFloat32(float32(offset)), 1, 1, 1, 1)
+	} else {
+		pos1D = mlx.Reshape(mlx.Arange(float64(offset), float64(offset+L), 1, mlx.Float32), 1, 1, L, 1)
 	}
-	positions := mustFromSliceInt32(pos, B, 1, L, 3)
-	cos, sin := qsaRopeCosSin(cfg, positions, dtype)
-	return ropeTables{positions: positions, cos: cos, sin: sin}
+	angles := mlx.Multiply(pos1D, rc.invFreq)
+	emb := mlx.Tile(angles, []int{1, 1, 1, 2})
+	cos := mlx.Astype(mlx.Cos(emb), dtype)
+	sin := mlx.Astype(mlx.Sin(emb), dtype)
+
+	// Build [B, 1, L, 3] int32 positions for QSA indexer cache.
+	var positions *mlx.Array
+	if B == 1 && L == 1 {
+		p := int32(offset)
+		positions = mustFromSliceInt32([]int32{p, p, p}, 1, 1, 1, 3)
+	} else {
+		pos := make([]int32, B*L*3)
+		for b := 0; b < B; b++ {
+			for i := 0; i < L; i++ {
+				p := int32(offset + i)
+				base := (b*L + i) * 3
+				pos[base] = p
+				pos[base+1] = p
+				pos[base+2] = p
+			}
+		}
+		positions = mustFromSliceInt32(pos, B, 1, L, 3)
+	}
+	return ropeTables{rc: rc, positions: positions, cos: cos, sin: sin}
 }
 
-func qsaRopeCosSin(cfg *Config, positions *mlx.Array, dtype mlx.Dtype) (cos, sin *mlx.Array) {
-	half := int(cfg.RopeDim) / 2
-	selector := make([]int32, half)
-	sections := cfg.RopeParameters.MRoPESection
-	if len(sections) == 3 && cfg.RopeParameters.MRoPEInterleaved {
-		for ch := int32(1); ch <= 2; ch++ {
-			limit := int(sections[ch]) * 3
-			if limit > half {
-				limit = half
-			}
-			for i := int(ch); i < limit; i += 3 {
-				selector[i] = ch
-			}
-		}
+func qsaRopeCosSin(rc *ropeConstants, cfg *Config, positions *mlx.Array, dtype mlx.Dtype) (cos, sin *mlx.Array) {
+	if rc == nil {
+		rc = newRopeConstants(cfg)
 	}
-	invFreq := make([]float32, half)
-	theta := float64(cfg.RopeParameters.RopeTheta)
-	ropeDimF := float64(cfg.RopeDim)
-	for i := range invFreq {
-		invFreq[i] = float32(1.0 / math.Pow(theta, float64(2*i)/ropeDimF))
-	}
-
-	selArr := mustFromSliceInt32(selector, half)
-	selected := mlx.Astype(mlx.TakeAxis(positions, selArr, 3), mlx.Float32)
-	angles := mlx.Multiply(selected, mustFromSliceFloat32(invFreq, 1, 1, 1, half))
+	selected := mlx.Astype(mlx.TakeAxis(positions, rc.selector, 3), mlx.Float32)
+	angles := mlx.Multiply(selected, rc.invFreq)
 	emb := mlx.Tile(angles, []int{1, 1, 1, 2})
 	return mlx.Astype(mlx.Cos(emb), dtype), mlx.Astype(mlx.Sin(emb), dtype)
 }
@@ -245,7 +322,7 @@ func applyQwenRoPE(x, cos, sin *mlx.Array, ropeDim int) *mlx.Array {
 
 // Sparse block indexer compression & attention --------------------------------
 
-func qsaCompressedKeys(rawKeys, positions *mlx.Array, indexer *attentionIndexer, cfg *Config) *mlx.Array {
+func qsaCompressedKeys(rawKeys, positions *mlx.Array, indexer *attentionIndexer, rc *ropeConstants, cfg *Config) *mlx.Array {
 	ratio := int(cfg.IndexerCompressRatio)
 	rs := rawKeys.Shape()
 	B, H, total, D := rs[0], rs[1], rs[2], rs[3]
@@ -261,7 +338,7 @@ func qsaCompressedKeys(rawKeys, positions *mlx.Array, indexer *attentionIndexer,
 	positions = mlx.Slice(positions, []int{0, 0, 0, 0}, []int{ps[0], ps[1], complete, 3}, []int{1, 1, 1, 1})
 	positions = mlx.Reshape(positions, ps[0], ps[1], groups, ratio, 3)
 	firstPos := mlx.SqueezeAxis(mlx.Slice(positions, []int{0, 0, 0, 0, 0}, []int{ps[0], ps[1], groups, 1, 3}, []int{1, 1, 1, 1, 1}), 3)
-	cos, sin := qsaRopeCosSin(cfg, firstPos, pooled.Dtype())
+	cos, sin := qsaRopeCosSin(rc, cfg, firstPos, pooled.Dtype())
 	return applyQwenRoPE(pooled, cos, sin, int(cfg.RopeDim))
 }
 

@@ -156,17 +156,38 @@ func (m *Model) materializeDerivedWeights() error {
 		add(l.weightT)
 		add(l.globalScale)
 	}
+	addPacked := func(p *packedLinear) {
+		if p == nil {
+			return
+		}
+		if p.base != nil {
+			add(p.base.weight)
+			add(p.base.scales)
+			add(p.base.weightT)
+		}
+		for _, gs := range p.gScales {
+			add(gs)
+		}
+	}
 	addHC := func(h *hyperConnection) {
 		if h == nil {
 			return
 		}
 		if h.norm != nil {
 			add(h.norm.weight)
+			add(h.norm.epsArr)
 		}
 		add(h.count)
+		add(h.two)
+		addPacked(h.packedInput)
 		addLinear(h.inputMixDown)
 		addLinear(h.inputMixUp)
 		addLinear(h.blockInject)
+	}
+
+	if m.ropeConst != nil {
+		add(m.ropeConst.invFreq)
+		add(m.ropeConst.selector)
 	}
 
 	if m.embed != nil {
@@ -182,6 +203,8 @@ func (m *Model) materializeDerivedWeights() error {
 		addHC(l.AttnConn)
 		addHC(l.MLPConn)
 		if l.Linear != nil {
+			addPacked(l.Linear.packedQKVZ)
+			addPacked(l.Linear.packedBA)
 			addLinear(l.Linear.inProjQKV)
 			addLinear(l.Linear.inProjZ)
 			addLinear(l.Linear.inProjB)
@@ -189,14 +212,18 @@ func (m *Model) materializeDerivedWeights() error {
 			addLinear(l.Linear.outProj)
 			add(l.Linear.convWeight)
 			add(l.Linear.aExp)
+			add(l.Linear.qkScale)
 			add(l.Linear.qScale)
 			add(l.Linear.kScale)
 		}
 		if l.Attention != nil {
+			addPacked(l.Attention.packedQKV)
 			addLinear(l.Attention.qProj)
 			addLinear(l.Attention.kProj)
 			addLinear(l.Attention.vProj)
 			addLinear(l.Attention.oProj)
+			add(l.Attention.zeroF32)
+			add(l.Attention.invSqrtIdx)
 			if l.Attention.qNorm != nil {
 				add(l.Attention.qNorm.weight)
 			}
@@ -225,6 +252,7 @@ func (m *Model) materializeDerivedWeights() error {
 				add(l.MoE.down.globalScale)
 			}
 			if l.MoE.shared != nil {
+				addPacked(l.MoE.shared.packedGateUp)
 				addLinear(l.MoE.shared.gateProj)
 				addLinear(l.MoE.shared.upProj)
 				addLinear(l.MoE.shared.downProj)
@@ -234,14 +262,19 @@ func (m *Model) materializeDerivedWeights() error {
 			add(l.PLE.convWeight)
 			addLinear(l.PLE.keyProj)
 			addLinear(l.PLE.valueProj)
+			add(l.PLE.invSqrtH)
+			add(l.PLE.gateEps)
 			if l.PLE.normConv != nil {
 				add(l.PLE.normConv.weight)
+				add(l.PLE.normConv.epsArr)
 			}
 			if l.PLE.normKey != nil {
 				add(l.PLE.normKey.weight)
+				add(l.PLE.normKey.epsArr)
 			}
 			if l.PLE.normQuery != nil {
 				add(l.PLE.normQuery.weight)
+				add(l.PLE.normQuery.epsArr)
 			}
 			add(l.PLE.headOffsets)
 			add(l.PLE.eosBoundary)

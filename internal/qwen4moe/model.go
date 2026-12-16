@@ -45,6 +45,7 @@ const (
 type Model struct {
 	cfg       *Config
 	modelCfg  *models.ModelConfig
+	ropeConst *ropeConstants
 	embed     *embeddingLayer
 	layers    []*Layer
 	outputMix *hyperConnection
@@ -177,6 +178,7 @@ func (m *Model) LoadWeightsFromMap(weights map[string]*mlx.Array) error {
 		}
 		m.layers[i] = l
 	}
+	m.ropeConst = newRopeConstants(m.cfg)
 	m.loaded = true
 	return nil
 }
@@ -265,9 +267,12 @@ type cacheListCarrier interface {
 // Long prefills (L > prefillChunkSize) are processed in chunks with periodic
 // per-layer-group Eval so Metal command buffer memory stays bounded, matching
 // Ollama's Qwen4 runner behavior.
-func (m *Model) Forward(_ context.Context, inputs *mlx.Array, cache models.Cache) (*mlx.Array, models.Cache) {
+func (m *Model) Forward(ctx context.Context, inputs *mlx.Array, cache models.Cache) (*mlx.Array, models.Cache) {
 	if !m.loaded {
 		panic("qwen4moe: Forward called before LoadWeights")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	var layerCaches []*layerCache
@@ -286,8 +291,23 @@ func (m *Model) Forward(_ context.Context, inputs *mlx.Array, cache models.Cache
 	s := inputs.Shape()
 	B, L := s[0], s[1]
 
+	// Extract input token IDs on CPU once before running any layers so host-backed
+	// PLE can compute n-gram hashes in Go with ZERO mid-forward GPU stalls!
+	var inputIDsCPU []int32
+	if len(m.hostPLE) > 0 {
+		idSrc := inputs
+		if idSrc.Dtype() != mlx.Int32 {
+			idSrc = mlx.Astype(idSrc, mlx.Int32)
+		}
+		if err := mlx.Eval(idSrc); err == nil {
+			if ids, err := mlx.ToSlice[int32](idSrc); err == nil && len(ids) == B*L {
+				inputIDsCPU = ids
+			}
+		}
+	}
+
 	if L <= prefillChunkSize {
-		return m.forwardChunk(inputs, layerCaches, true), cache
+		return m.forwardChunk(ctx, inputs, inputIDsCPU, layerCaches, true), cache
 	}
 
 	var logits *mlx.Array
@@ -297,8 +317,19 @@ func (m *Model) Forward(_ context.Context, inputs *mlx.Array, cache models.Cache
 			end = L
 		}
 		chunk := mlx.Slice(inputs, []int{0, start}, []int{B, end}, []int{1, 1})
+		var chunkCPU []int32
+		if len(inputIDsCPU) == B*L {
+			if B == 1 {
+				chunkCPU = inputIDsCPU[start:end]
+			} else {
+				chunkCPU = make([]int32, 0, B*(end-start))
+				for b := 0; b < B; b++ {
+					chunkCPU = append(chunkCPU, inputIDsCPU[b*L+start:b*L+end]...)
+				}
+			}
+		}
 		isLast := end == L
-		logits = m.forwardChunk(chunk, layerCaches, isLast)
+		logits = m.forwardChunk(ctx, chunk, chunkCPU, layerCaches, isLast)
 		if !isLast {
 			mlx.ClearCache()
 		}
@@ -306,7 +337,7 @@ func (m *Model) Forward(_ context.Context, inputs *mlx.Array, cache models.Cache
 	return logits, cache
 }
 
-func (m *Model) forwardChunk(inputs *mlx.Array, layerCaches []*layerCache, computeLogits bool) *mlx.Array {
+func (m *Model) forwardChunk(ctx context.Context, inputs *mlx.Array, inputIDsCPU []int32, layerCaches []*layerCache, computeLogits bool) *mlx.Array {
 	offset := 0
 	if len(layerCaches) > 0 && layerCaches[0] != nil {
 		offset = layerCaches[0].offset
@@ -317,7 +348,7 @@ func (m *Model) forwardChunk(inputs *mlx.Array, layerCaches []*layerCache, compu
 	isPrefill := L > 1
 
 	emb := m.embed.Forward(inputs)
-	rope := newRopeTables(m.cfg, B, L, offset, emb.Dtype())
+	rope := newRopeTables(m.ropeConst, m.cfg, B, L, offset, emb.Dtype())
 	hidden := expandStreams(emb, m.cfg)
 
 	var evalBuf []*mlx.Array
@@ -327,21 +358,21 @@ func (m *Model) forwardChunk(inputs *mlx.Array, layerCaches []*layerCache, compu
 			lc = layerCaches[i]
 		}
 		if layer.PLE != nil {
-			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, inputs, lc, m.cfg))
+			hidden = mlx.Add(hidden, layer.PLE.Forward(ctx, hidden, inputs, inputIDsCPU, lc, m.cfg))
 		}
 
-		branchIn, attnState := layer.AttnConn.Prepare(hidden, m.cfg)
+		branchIn, attnState := layer.AttnConn.Prepare(ctx, hidden, m.cfg)
 		var branchOut *mlx.Array
 		if layer.Linear != nil {
-			branchOut = layer.Linear.Forward(branchIn, lc, m.cfg)
+			branchOut = layer.Linear.Forward(ctx, branchIn, lc, m.cfg)
 		} else {
-			branchOut = layer.Attention.Forward(branchIn, lc, rope, offset, m.cfg)
+			branchOut = layer.Attention.Forward(ctx, branchIn, lc, rope, offset, m.cfg)
 		}
-		hidden = layer.AttnConn.Inject(attnState, branchOut, m.cfg)
+		hidden = layer.AttnConn.Inject(ctx, attnState, branchOut, m.cfg)
 
-		mlpIn, mlpState := layer.MLPConn.Prepare(hidden, m.cfg)
-		mlpOut := layer.MoE.Forward(mlpIn, m.cfg)
-		hidden = layer.MLPConn.Inject(mlpState, mlpOut, m.cfg)
+		mlpIn, mlpState := layer.MLPConn.Prepare(ctx, hidden, m.cfg)
+		mlpOut := layer.MoE.Forward(ctx, mlpIn, m.cfg)
+		hidden = layer.MLPConn.Inject(ctx, mlpState, mlpOut, m.cfg)
 
 		if lc != nil {
 			lc.offset += L
@@ -389,6 +420,6 @@ func (m *Model) forwardChunk(inputs *mlx.Array, layerCaches []*layerCache, compu
 		hs := hidden.Shape()
 		hidden = mlx.Slice(hidden, []int{0, L - 1, 0}, []int{B, L, hs[2]}, []int{1, 1, 1})
 	}
-	finalHidden := m.outputMix.Reduce(hidden, m.cfg)
+	finalHidden := m.outputMix.Reduce(ctx, hidden, m.cfg)
 	return m.lmHead.Forward(finalHidden)
 }

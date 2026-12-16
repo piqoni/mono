@@ -219,3 +219,41 @@ func TestOpenHostPLETablesFromSafetensors(t *testing.T) {
 		t.Fatalf("expected %d skipped PLE tensors, got %d", int(cfg.SplitNGramParts)*3, len(skipped))
 	}
 }
+
+func TestComputePLEHashesCPU(t *testing.T) {
+	// ngramSize=3 (histW=2), headsPerNGram=2 -> 4 heads (2 bigram + 2 trigram).
+	const eos int64 = 99
+	mult := []int64{3, 5, 7}
+	offsets := []int64{0, 100, 200, 300}
+	moduli := []int64{97, 89, 83, 79}
+
+	hist := []int64{eos, eos}
+	tokens := []int32{10, 20, 99, 30}
+	ids := computePLEHashesCPU(tokens, hist, 1, 4, 3, 2, eos, mult, offsets, moduli)
+	if len(ids) != 4*4 {
+		t.Fatalf("got %d ids, want 16", len(ids))
+	}
+	// After [10, 20, 99, 30], trailing histW=2 tokens must be [99, 30].
+	if hist[0] != 99 || hist[1] != 30 {
+		t.Fatalf("updated hist = %v, want [99 30]", hist)
+	}
+	// Token at t=3 is 30; previous token at t=2 is EOS (99), so shifts must be [30, 99, 99].
+	bgMix := (int64(30) * 3) ^ (eos * 5)
+	tgMix := bgMix ^ (eos * 7)
+	wantH0 := int32((bgMix%97+97)%97 + 0)
+	wantH2 := int32((tgMix%83+83)%83 + 200)
+	if ids[3*4+0] != wantH0 || ids[3*4+2] != wantH2 {
+		t.Fatalf("EOS-masked t=3 hashes = (%d, %d), want (%d, %d)", ids[3*4+0], ids[3*4+2], wantH0, wantH2)
+	}
+	// Verify streaming 1 token at a time matches batch computation!
+	histStream := []int64{eos, eos}
+	var streamed []int32
+	for _, tok := range tokens {
+		streamed = append(streamed, computePLEHashesCPU([]int32{tok}, histStream, 1, 1, 3, 2, eos, mult, offsets, moduli)...)
+	}
+	for i := range ids {
+		if streamed[i] != ids[i] {
+			t.Fatalf("streaming mismatch at %d: got %d, want %d", i, streamed[i], ids[i])
+		}
+	}
+}

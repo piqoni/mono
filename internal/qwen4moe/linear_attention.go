@@ -1,20 +1,41 @@
 package qwen4moe
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sync"
 
 	"github.com/tmc/mlx-go/mlx"
+	mlxcompile "github.com/tmc/mlx-go/mlx/compile"
 	"github.com/tmc/mlx-go/mlx/fast"
 )
 
+var (
+	linGateOnce sync.Once
+	linGateComp *mlxcompile.Compiled
+)
+
+func getCompiledLinearOutGate() *mlxcompile.Compiled {
+	linGateOnce.Do(func() {
+		linGateComp = mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
+			out, gate := in[0], in[1]
+			dt := out.Dtype()
+			gated := mlx.Multiply(mlx.Astype(out, mlx.Float32), mlx.Sigmoid(mlx.Astype(gate, mlx.Float32)))
+			return []*mlx.Array{mlx.Astype(gated, dt)}, nil
+		}, mlxcompile.WithShapeless(true))
+	})
+	return linGateComp
+}
+
 type linearAttention struct {
-	inProjQKV *linearLayer
-	inProjZ   *linearLayer
-	inProjB   *linearLayer
-	inProjA   *linearLayer
-	outProj   *linearLayer
+	packedQKVZ *packedLinear // fused in_proj_qkv + in_proj_z when compatible
+	packedBA   *packedLinear // fused in_proj_b + in_proj_a when compatible
+	inProjQKV  *linearLayer
+	inProjZ    *linearLayer
+	inProjB    *linearLayer
+	inProjA    *linearLayer
+	outProj    *linearLayer
 
 	convWeight *mlx.Array // [convDim, convKernel, 1]
 	convGroups int32
@@ -24,6 +45,7 @@ type linearAttention struct {
 	normWeight *mlx.Array // regular (non-zero-centered) RMSNorm weight [Dv]
 	dtBias     *mlx.Array // [Hv]
 	aExp       *mlx.Array // exp(A_log.float32) [Hv]
+	qkScale    *mlx.Array // [2] float32: {1/Dk, 1/sqrt(Dk)}
 
 	numKHeads int
 	numVHeads int
@@ -94,11 +116,7 @@ func loadLinearAttention(cfg *Config, tensors map[string]*mlx.Array, prefix stri
 	aExp := mlx.Exp(mlx.Astype(aLog, mlx.Float32))
 
 	invSqrtDk := float32(1.0 / math.Sqrt(float64(headKDim)))
-	return &linearAttention{
-		inProjQKV:  qkv,
-		inProjZ:    z,
-		inProjB:    bProj,
-		inProjA:    aProj,
+	la := &linearAttention{
 		outProj:    outProj,
 		convWeight: convW,
 		convGroups: int32(convW.Shape()[0]),
@@ -107,6 +125,7 @@ func loadLinearAttention(cfg *Config, tensors map[string]*mlx.Array, prefix stri
 		normWeight: normW,
 		dtBias:     dtBias,
 		aExp:       aExp,
+		qkScale:    mustFromSliceFloat32([]float32{invSqrtDk * invSqrtDk, invSqrtDk}, 2),
 		numKHeads:  numKHeads,
 		numVHeads:  numVHeads,
 		headKDim:   headKDim,
@@ -115,18 +134,54 @@ func loadLinearAttention(cfg *Config, tensors map[string]*mlx.Array, prefix stri
 		valueDim:   valueDim,
 		qScale:     mustScalarFloat32(invSqrtDk * invSqrtDk),
 		kScale:     mustScalarFloat32(invSqrtDk),
-	}, nil
+	}
+
+	if packed := packLinears(qkv, z); packed != nil {
+		la.packedQKVZ = packed
+	} else {
+		la.inProjQKV = qkv
+		la.inProjZ = z
+	}
+	if packed := packLinears(bProj, aProj); packed != nil {
+		la.packedBA = packed
+	} else {
+		la.inProjB = bProj
+		la.inProjA = aProj
+	}
+	return la, nil
 }
 
-func (a *linearAttention) Forward(x *mlx.Array, cache *layerCache, cfg *Config) *mlx.Array {
+func (a *linearAttention) Forward(ctx context.Context, x *mlx.Array, cache *layerCache, cfg *Config) *mlx.Array {
 	s := x.Shape()
 	B, L := s[0], s[1]
 	inDtype := x.Dtype()
 
-	qkv := a.inProjQKV.Forward(x)
-	z := mlx.Reshape(a.inProjZ.Forward(x), B, L, a.numVHeads, a.headVDim)
-	betaLogits := a.inProjB.Forward(x)
-	alphaLogits := a.inProjA.Forward(x)
+	var qkv, zFlat *mlx.Array
+	if a.packedQKVZ != nil {
+		parts := a.packedQKVZ.ForwardSplit(x)
+		qkv, zFlat = parts[0], parts[1]
+	} else {
+		qkv = a.inProjQKV.Forward(x)
+		zFlat = a.inProjZ.Forward(x)
+	}
+	z := mlx.Reshape(zFlat, B, L, a.numVHeads, a.headVDim)
+
+	var ba *mlx.Array
+	var betaLogits, alphaLogits *mlx.Array
+	if a.packedBA != nil {
+		if !a.packedBA.hasGlobalScales() {
+			// Single matmul produces packed [beta | alpha] directly for the fused Metal kernel!
+			ba = a.packedBA.ForwardRaw(x)
+		} else {
+			parts := a.packedBA.ForwardSplit(x)
+			betaLogits, alphaLogits = parts[0], parts[1]
+			ba = mustConcatAxis([]*mlx.Array{betaLogits, alphaLogits}, -1)
+		}
+	} else {
+		betaLogits = a.inProjB.Forward(x)
+		alphaLogits = a.inProjA.Forward(x)
+		ba = mustConcatAxis([]*mlx.Array{betaLogits, alphaLogits}, -1)
+	}
 
 	// Causal depthwise Conv1d + SiLU with rolling [convKernel-1] state.
 	convTail := a.convKernel - 1
@@ -140,11 +195,59 @@ func (a *linearAttention) Forward(x *mlx.Array, cache *layerCache, cfg *Config) 
 	if cache != nil && convTail > 0 {
 		totalLen := convInput.Shape()[1]
 		newConv := mlx.Slice(convInput, []int{0, totalLen - convTail, 0}, []int{B, totalLen, a.convDim}, []int{1, 1, 1})
-		cache.convState = mlx.Contiguous(newConv, false)
+		if L > 1 {
+			newConv = mlx.Contiguous(newConv, false)
+		}
+		cache.convState = newConv
 	}
 	convOut := silu(mlx.Conv1d(convInput, a.convWeight, 1, 0, 1, a.convGroups))
 
-	// Split [q | k | v] from convOut and reshape into heads.
+	// Recurrent state [B, Hv, Dv, Dk] in float32.
+	var state *mlx.Array
+	if cache != nil && cache.ssmState != nil {
+		state = cache.ssmState
+	} else {
+		state = mlx.Zeros([]int{B, a.numVHeads, a.headVDim, a.headKDim}, mlx.Float32)
+	}
+
+	// Fast path: single fused Metal kernel (Q/K RMSNorm + scaling + softplus + exp decay +
+	// sigmoid beta + FP32-state recurrence in one launch, ported from Ollama's gated_delta.go).
+	out, nextState, fusedOK := fusedGatedDeltaMetal(
+		convOut, ba, a.dtBias, a.aExp, a.qkScale, state,
+		B, L, a.numKHeads, a.numVHeads, a.headKDim, a.headVDim,
+	)
+	if !fusedOK {
+		out, nextState = a.unfusedGatedDelta(convOut, ba, betaLogits, alphaLogits, state, B, L)
+	}
+	if cache != nil {
+		cache.ssmState = nextState
+	}
+
+	// Non-zero-centered RMSNorm followed by Qwen4's FP32 sigmoid output gate.
+	outDtype := out.Dtype()
+	normW := a.normWeight
+	if normW.Dtype() != outDtype {
+		normW = mlx.Astype(normW, outDtype)
+	}
+	out = fast.RMSNorm(out, normW, cfg.RMSNormEps, nil)
+	if res, err := getCompiledLinearOutGate().Compute(ctx, out, z); err == nil && len(res) == 1 {
+		out = res[0]
+	} else {
+		out = mlx.Astype(mlx.Multiply(mlx.Astype(out, mlx.Float32), mlx.Sigmoid(mlx.Astype(z, mlx.Float32))), outDtype)
+	}
+	out = mlx.Reshape(out, B, L, a.valueDim)
+	if out.Dtype() != inDtype {
+		out = mlx.Astype(out, inDtype)
+	}
+	return a.outProj.Forward(out)
+}
+
+func (a *linearAttention) unfusedGatedDelta(convOut, ba, betaLogits, alphaLogits, state *mlx.Array, B, L int) (*mlx.Array, *mlx.Array) {
+	if betaLogits == nil || alphaLogits == nil {
+		betaLogits = mlx.Slice(ba, []int{0, 0, 0}, []int{B, L, a.numVHeads}, []int{1, 1, 1})
+		alphaLogits = mlx.Slice(ba, []int{0, 0, a.numVHeads}, []int{B, L, 2 * a.numVHeads}, []int{1, 1, 1})
+	}
+
 	q := mlx.Slice(convOut, []int{0, 0, 0}, []int{B, L, a.keyDim}, []int{1, 1, 1})
 	k := mlx.Slice(convOut, []int{0, 0, a.keyDim}, []int{B, L, 2 * a.keyDim}, []int{1, 1, 1})
 	v := mlx.Slice(convOut, []int{0, 0, 2 * a.keyDim}, []int{B, L, 2*a.keyDim + a.valueDim}, []int{1, 1, 1})
@@ -152,9 +255,6 @@ func (a *linearAttention) Forward(x *mlx.Array, cache *layerCache, cfg *Config) 
 	k = mlx.Reshape(k, B, L, a.numKHeads, a.headKDim)
 	v = mlx.Reshape(v, B, L, a.numVHeads, a.headVDim)
 
-	// Q/K L2 normalization via RMSNorm (RMSNorm divides by sqrt(mean(x^2)+1e-6) = ||x||_2 / sqrt(Dk)):
-	//   q_norm = RMSNorm(q) * (1 / Dk)        = q / (||q||_2 * sqrt(Dk))
-	//   k_norm = RMSNorm(k) * (1 / sqrt(Dk))  = k / ||k||_2
 	qScale := a.qScale
 	kScale := a.kScale
 	if qScale.Dtype() != q.Dtype() {
@@ -164,7 +264,6 @@ func (a *linearAttention) Forward(x *mlx.Array, cache *layerCache, cfg *Config) 
 	q = mlx.Multiply(fast.RMSNorm(q, nil, 1e-6, nil), qScale)
 	k = mlx.Multiply(fast.RMSNorm(k, nil, 1e-6, nil), kScale)
 
-	// Decay gate g = exp(-exp(A_log) * softplus(a + dt_bias)), beta = sigmoid(b).
 	dtBias := a.dtBias
 	if dtBias.Dtype() != alphaLogits.Dtype() {
 		dtBias = mlx.Astype(dtBias, alphaLogits.Dtype())
@@ -178,152 +277,211 @@ func (a *linearAttention) Forward(x *mlx.Array, cache *layerCache, cfg *Config) 
 	if beta.Dtype() != q.Dtype() {
 		beta = mlx.Astype(beta, q.Dtype())
 	}
-
-	// Recurrent state [B, Hv, Dv, Dk] in float32.
-	var state *mlx.Array
-	if cache != nil && cache.ssmState != nil {
-		state = cache.ssmState
-	} else {
-		state = mlx.Zeros([]int{B, a.numVHeads, a.headVDim, a.headKDim}, mlx.Float32)
-	}
-
-	out, nextState := gatedDeltaRecurrence(q, k, v, g, beta, state, B, L, a.numKHeads, a.numVHeads, a.headKDim, a.headVDim)
-	if cache != nil {
-		cache.ssmState = nextState
-	}
-
-	// Non-zero-centered RMSNorm followed by Qwen4's sigmoid output gate (computed in FP32).
-	outDtype := out.Dtype()
-	normW := a.normWeight
-	if normW.Dtype() != outDtype {
-		normW = mlx.Astype(normW, outDtype)
-	}
-	out = fast.RMSNorm(out, normW, cfg.RMSNormEps, nil)
-	out = mlx.Astype(mlx.Multiply(mlx.Astype(out, mlx.Float32), mlx.Sigmoid(mlx.Astype(z, mlx.Float32))), outDtype)
-	out = mlx.Reshape(out, B, L, a.valueDim)
-	if out.Dtype() != inDtype {
-		out = mlx.Astype(out, inDtype)
-	}
-	return a.outProj.Forward(out)
+	return gatedDeltaRecurrenceGraph(q, k, v, g, beta, state, B, L, a.numKHeads, a.numVHeads, a.headKDim, a.headVDim)
 }
 
-// GatedDeltaNet Metal kernel (FP32 state) + pure-MLX fallback -----------------
+// Single-launch fused GatedDeltaNet Metal kernel ------------------------------
 
 var (
-	gdnKernelOnce sync.Once
-	gdnKernel     *fast.Kernel
-	gdnKernelErr  error
+	fusedGDNKernelOnce sync.Once
+	fusedGDNKernel     *fast.Kernel
+	fusedGDNKernelErr  error
 )
 
-func getGatedDeltaMetalKernel() (*fast.Kernel, error) {
-	gdnKernelOnce.Do(func() {
+func getFusedGatedDeltaKernel() (*fast.Kernel, error) {
+	fusedGDNKernelOnce.Do(func() {
+		const header = `
+template <typename T>
+inline T gdn_sigmoid(T x) {
+  auto y = static_cast<T>(1) / (static_cast<T>(1) + metal::exp(metal::abs(x)));
+  return (x < static_cast<T>(0)) ? y : static_cast<T>(1) - y;
+}
+
+template <typename T>
+inline T gdn_logaddexp(T x, T y) {
+  if (metal::isnan(x) || metal::isnan(y)) {
+    return metal::numeric_limits<T>::quiet_NaN();
+  }
+  constexpr T inf = metal::numeric_limits<T>::infinity();
+  T maxval = metal::max(x, y);
+  T minval = metal::min(x, y);
+  return (minval == -inf || maxval == inf)
+      ? maxval
+      : (maxval + static_cast<T>(metal::log1p(metal::exp(static_cast<float>(minval - maxval)))));
+}
+`
 		const source = `
+constexpr int SIMDGroups = 4;
+constexpr int ValuesPerSIMD = DvTile / SIMDGroups;
+constexpr int StatePerLane = Dk / 32;
+constexpr int QDim = Hk * Dk;
+
+auto lane = thread_position_in_threadgroup.x;
+auto simd_idx = thread_position_in_threadgroup.y;
 auto n = thread_position_in_grid.z;
 auto b_idx = n / Hv;
 auto hv_idx = n % Hv;
 auto hk_idx = hv_idx / (Hv / Hk);
-constexpr int n_per_t = Dk / 32;
+auto value_tile = threadgroup_position_in_grid.y;
 int seq_len = T[0];
 
-auto q_ = q + b_idx * seq_len * Hk * Dk + hk_idx * Dk;
-auto k_ = k + b_idx * seq_len * Hk * Dk + hk_idx * Dk;
-auto v_ = v + b_idx * seq_len * Hv * Dv + hv_idx * Dv;
-y += b_idx * seq_len * Hv * Dv + hv_idx * Dv;
+threadgroup InT q_cache[Dk];
+threadgroup InT k_cache[Dk];
+threadgroup InT decay_cache[1];
+threadgroup InT beta_cache[1];
 
-auto dk_idx = thread_position_in_threadgroup.x;
-auto dv_idx = thread_position_in_grid.y;
-
-auto i_state = state_in + (n * Dv + dv_idx) * Dk;
-auto o_state = state_out + (n * Dv + dv_idx) * Dk;
-
-float state[n_per_t];
-for (int i = 0; i < n_per_t; ++i) {
-  auto s_idx = n_per_t * dk_idx + i;
-  state[i] = static_cast<float>(i_state[s_idx]);
+float state[ValuesPerSIMD][StatePerLane];
+for (int value_iter = 0; value_iter < ValuesPerSIMD; ++value_iter) {
+  auto dv_idx = value_tile * DvTile + simd_idx + value_iter * SIMDGroups;
+  auto state_offset = (n * Dv + dv_idx) * Dk;
+  for (int i = 0; i < StatePerLane; ++i) {
+    auto d = StatePerLane * lane + i;
+    state[value_iter][i] = state_in[state_offset + d];
+  }
 }
-
-auto g_ = g + b_idx * seq_len * Hv;
-auto beta_ = beta + b_idx * seq_len * Hv;
 
 for (int t = 0; t < seq_len; ++t) {
-  float kv_mem = 0.0f;
-  float decay = static_cast<float>(g_[hv_idx]);
-  for (int i = 0; i < n_per_t; ++i) {
-    auto s_idx = n_per_t * dk_idx + i;
-    state[i] = state[i] * decay;
-    kv_mem += state[i] * static_cast<float>(k_[s_idx]);
-  }
-  kv_mem = simd_sum(kv_mem);
+  if (simd_idx == 0) {
+    auto token = packed + (b_idx * seq_len + t) * PackedDim;
+    float q_values[StatePerLane];
+    float k_values[StatePerLane];
+    float q_squares = 0.0f;
+    float k_squares = 0.0f;
 
-  float delta = (static_cast<float>(v_[dv_idx]) - kv_mem) * static_cast<float>(beta_[hv_idx]);
+    for (int i = 0; i < StatePerLane; ++i) {
+      auto d = StatePerLane * lane + i;
+      float q_value = static_cast<float>(token[hk_idx * Dk + d]);
+      float k_value = static_cast<float>(token[QDim + hk_idx * Dk + d]);
+      q_values[i] = q_value;
+      k_values[i] = k_value;
+      q_squares += q_value * q_value;
+      k_squares += k_value * k_value;
+    }
 
-  float out = 0.0f;
-  for (int i = 0; i < n_per_t; ++i) {
-    auto s_idx = n_per_t * dk_idx + i;
-    state[i] = state[i] + static_cast<float>(k_[s_idx]) * delta;
-    out += state[i] * static_cast<float>(q_[s_idx]);
+    q_squares = simd_sum(q_squares);
+    k_squares = simd_sum(k_squares);
+    float q_inv_rms = metal::precise::rsqrt(q_squares / float(Dk) + 1.0e-6f);
+    float k_inv_rms = metal::precise::rsqrt(k_squares / float(Dk) + 1.0e-6f);
+    InT q_scale = static_cast<InT>(qk_scale[0]);
+    InT k_scale = static_cast<InT>(qk_scale[1]);
+    for (int i = 0; i < StatePerLane; ++i) {
+      auto d = StatePerLane * lane + i;
+      InT q_norm = static_cast<InT>(q_values[i] * q_inv_rms);
+      InT k_norm = static_cast<InT>(k_values[i] * k_inv_rms);
+      q_cache[d] = static_cast<InT>(q_norm * q_scale);
+      k_cache[d] = static_cast<InT>(k_norm * k_scale);
+    }
+
+    if (lane == 0) {
+      auto ba_row = (b_idx * seq_len + t) * 2 * Hv;
+      InT gate_input = static_cast<InT>(ba[ba_row + Hv + hv_idx] + dt_bias[hv_idx]);
+      InT softplus = gdn_logaddexp(gate_input, static_cast<InT>(0));
+      float decay = metal::precise::exp(-static_cast<float>(softplus) * a_exp[hv_idx]);
+      decay_cache[0] = static_cast<InT>(decay);
+      beta_cache[0] = gdn_sigmoid(ba[ba_row + hv_idx]);
+    }
   }
-  out = simd_sum(out);
-  if (thread_index_in_simdgroup == 0) {
-    y[dv_idx] = static_cast<InT>(out);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int value_iter = 0; value_iter < ValuesPerSIMD; ++value_iter) {
+    auto dv_idx = value_tile * DvTile + simd_idx + value_iter * SIMDGroups;
+    float projection = 0.0f;
+    for (int i = 0; i < StatePerLane; ++i) {
+      auto d = StatePerLane * lane + i;
+      state[value_iter][i] *= static_cast<float>(decay_cache[0]);
+      projection += state[value_iter][i] * static_cast<float>(k_cache[d]);
+    }
+    projection = simd_sum(projection);
+
+    auto token = packed + (b_idx * seq_len + t) * PackedDim;
+    float v_value = static_cast<float>(token[2 * QDim + hv_idx * Dv + dv_idx]);
+    float delta = (v_value - projection) * static_cast<float>(beta_cache[0]);
+
+    float out = 0.0f;
+    for (int i = 0; i < StatePerLane; ++i) {
+      auto d = StatePerLane * lane + i;
+      state[value_iter][i] += static_cast<float>(k_cache[d]) * delta;
+      out += state[value_iter][i] * static_cast<float>(q_cache[d]);
+    }
+    out = simd_sum(out);
+    if (lane == 0) {
+      y[((b_idx * seq_len + t) * Hv + hv_idx) * Dv + dv_idx] = static_cast<InT>(out);
+    }
   }
-  q_ += Hk * Dk;
-  k_ += Hk * Dk;
-  v_ += Hv * Dv;
-  y += Hv * Dv;
-  g_ += Hv;
-  beta_ += Hv;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-for (int i = 0; i < n_per_t; ++i) {
-  auto s_idx = n_per_t * dk_idx + i;
-  o_state[s_idx] = static_cast<StT>(state[i]);
+for (int value_iter = 0; value_iter < ValuesPerSIMD; ++value_iter) {
+  auto dv_idx = value_tile * DvTile + simd_idx + value_iter * SIMDGroups;
+  auto state_offset = (n * Dv + dv_idx) * Dk;
+  for (int i = 0; i < StatePerLane; ++i) {
+    auto d = StatePerLane * lane + i;
+    state_out[state_offset + d] = state[value_iter][i];
+  }
 }
 `
-		gdnKernel, gdnKernelErr = fast.MetalKernel(
-			"qwen4_gated_delta_recurrence",
-			[]string{"q", "k", "v", "g", "beta", "state_in", "T"},
+		fusedGDNKernel, fusedGDNKernelErr = fast.MetalKernelWithHeader(
+			"qwen4_fused_gated_delta",
+			[]string{"packed", "ba", "dt_bias", "a_exp", "qk_scale", "state_in", "T"},
 			[]string{"y", "state_out"},
 			source,
+			header,
+			true,
+			false,
 		)
 	})
-	return gdnKernel, gdnKernelErr
+	return fusedGDNKernel, fusedGDNKernelErr
 }
 
-func gatedDeltaRecurrence(q, k, v, g, beta, state *mlx.Array, B, L, Hk, Hv, Dk, Dv int) (*mlx.Array, *mlx.Array) {
-	if Dk%32 == 0 && Hv%Hk == 0 && Dv > 0 {
-		if kernel, err := getGatedDeltaMetalKernel(); err == nil && kernel != nil {
-			inDtype := q.Dtype()
-			tgY := 4
-			if Dv < tgY {
-				tgY = Dv
-			}
-			for Dv%tgY != 0 && tgY > 1 {
-				tgY--
-			}
-			outs, err := kernel.ApplyWithOptions(
-				[]*mlx.Array{q, k, v, g, beta, state, mlx.ScalarInt32(int32(L))},
-				fast.ApplyOptions{
-					Grid:         [3]int{32, Dv, B * Hv},
-					ThreadGroup:  [3]int{32, tgY, 1},
-					OutputShapes: [][]int{{B, L, Hv, Dv}, {B, Hv, Dv, Dk}},
-					OutputDtypes: []mlx.Dtype{inDtype, mlx.Float32},
-					TemplateArgs: []fast.TemplateArg{
-						fast.Dtype("InT", inDtype),
-						fast.Dtype("StT", mlx.Float32),
-						fast.Int("Dk", Dk),
-						fast.Int("Dv", Dv),
-						fast.Int("Hk", Hk),
-						fast.Int("Hv", Hv),
-					},
-				},
-			)
-			if err == nil && len(outs) == 2 {
-				return outs[0], outs[1]
-			}
-		}
+func fusedGatedDeltaMetal(packed, ba, dtBias, aExp, qkScale, state *mlx.Array, B, L, Hk, Hv, Dk, Dv int) (*mlx.Array, *mlx.Array, bool) {
+	if Dk%32 != 0 || Dv%16 != 0 || Hv%Hk != 0 || L <= 0 {
+		return nil, nil, false
 	}
-	return gatedDeltaRecurrenceGraph(q, k, v, g, beta, state, B, L, Hk, Hv, Dk, Dv)
+	inDtype := packed.Dtype()
+	if inDtype != mlx.Bfloat16 && inDtype != mlx.Float16 {
+		return nil, nil, false
+	}
+	if ba.Dtype() != inDtype {
+		ba = mlx.Astype(ba, inDtype)
+	}
+	if dtBias.Dtype() != inDtype {
+		dtBias = mlx.Astype(dtBias, inDtype)
+	}
+	if aExp.Dtype() != mlx.Float32 || state.Dtype() != mlx.Float32 {
+		return nil, nil, false
+	}
+
+	kernel, err := getFusedGatedDeltaKernel()
+	if err != nil || kernel == nil {
+		return nil, nil, false
+	}
+	dvTile := 32
+	if Dv%dvTile != 0 {
+		dvTile = 16
+	}
+	packedDim := packed.Shape()[2]
+	outs, err := kernel.ApplyWithOptions(
+		[]*mlx.Array{packed, ba, dtBias, aExp, qkScale, state, mlx.ScalarInt32(int32(L))},
+		fast.ApplyOptions{
+			Grid:         [3]int{32, (Dv / dvTile) * 4, B * Hv},
+			ThreadGroup:  [3]int{32, 4, 1},
+			OutputShapes: [][]int{{B, L, Hv, Dv}, {B, Hv, Dv, Dk}},
+			OutputDtypes: []mlx.Dtype{inDtype, mlx.Float32},
+			TemplateArgs: []fast.TemplateArg{
+				fast.Dtype("InT", inDtype),
+				fast.Int("Hk", Hk),
+				fast.Int("Dk", Dk),
+				fast.Int("Hv", Hv),
+				fast.Int("Dv", Dv),
+				fast.Int("PackedDim", packedDim),
+				fast.Int("DvTile", dvTile),
+			},
+		},
+	)
+	if err != nil || len(outs) != 2 {
+		return nil, nil, false
+	}
+	return outs[0], outs[1], true
 }
 
 func gatedDeltaRecurrenceGraph(q, k, v, g, beta, state *mlx.Array, B, L, Hk, Hv, Dk, Dv int) (*mlx.Array, *mlx.Array) {

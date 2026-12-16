@@ -1,10 +1,13 @@
 package qwen4moe
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/tmc/mlx-go/mlx"
+	mlxcompile "github.com/tmc/mlx-go/mlx/compile"
 )
 
 // PLE (Engram) is Qwen4's n-gram embedding module attached to layers listed in
@@ -25,9 +28,37 @@ type PLE struct {
 	headModuli       []*mlx.Array
 	eosBoundary      *mlx.Array
 
+	// Precomputed CPU hash constants for zero-stall host PLE lookup.
+	multCPU    []int64
+	offsetsCPU []int64
+	moduliCPU  []int64
+
+	// Precomputed scalar constants (zero per-token host uploads).
+	invSqrtH *mlx.Array
+	gateEps  *mlx.Array
+
 	shards        []*embeddingLayer
 	shardRows     int64
 	hostEmbedding *hostPLETable
+}
+
+var (
+	pleGateOnce sync.Once
+	pleGateComp *mlxcompile.Compiled
+)
+
+func getCompiledPLEGate() *mlxcompile.Compiled {
+	pleGateOnce.Do(func() {
+		pleGateComp = mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
+			key, query, invSqrtH, eps, valProj := in[0], in[1], in[2], in[3], in[4]
+			gate := mlx.Multiply(mlx.SumAxis(mlx.Multiply(key, query), -1, false), invSqrtH)
+			gate = mlx.Multiply(mlx.Sqrt(mlx.Maximum(mlx.Abs(gate), eps)), mlx.Sign(gate))
+			gate = mlx.ExpandDims(mlx.Sigmoid(gate), -1)
+			value := mlx.Multiply(gate, mlx.ExpandDims(valProj, 2))
+			return []*mlx.Array{value}, nil
+		}, mlxcompile.WithShapeless(true))
+	})
+	return pleGateComp
 }
 
 func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string, hostTable *hostPLETable) (*PLE, error) {
@@ -90,8 +121,20 @@ func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string, hostTabl
 
 	var shards []*embeddingLayer
 	var shardRows int64
+	var multCPU, offsetsCPU, moduliCPU []int64
+
 	if hostTable != nil {
 		shardRows = int64(hostTable.rows)
+		// Extract tiny hash constant tables onto CPU once at load for zero-stall hashing.
+		if err := mlx.Eval(layerMult, headOffsets, headVocabSizes); err == nil {
+			if m, err := mlx.ToSlice[int64](layerMult); err == nil && len(m) >= int(cfg.NGramSize) {
+				if o, err := mlx.ToSlice[int64](headOffsets); err == nil && len(o) >= numHeads {
+					if v, err := mlx.ToSlice[int64](headVocabSizes); err == nil && len(v) >= numHeads {
+						multCPU, offsetsCPU, moduliCPU = m, o, v
+					}
+				}
+			}
+		}
 	} else {
 		shards = make([]*embeddingLayer, cfg.SplitNGramParts)
 		for i := 0; i < int(cfg.SplitNGramParts); i++ {
@@ -118,6 +161,7 @@ func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string, hostTabl
 		headModuli[h] = mlx.TakeAxis(headVocabSizes, mlx.ScalarInt32(int32(h)), 0)
 	}
 
+	actDtype := normKey.weight.Dtype()
 	return &PLE{
 		convWeight:       convW,
 		convGroups:       int32(streamDim),
@@ -131,10 +175,71 @@ func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string, hostTabl
 		multiplierScales: multScales,
 		headModuli:       headModuli,
 		eosBoundary:      mustScalarInt64(cfg.EOSTokenID),
+		multCPU:          multCPU,
+		offsetsCPU:       offsetsCPU,
+		moduliCPU:        moduliCPU,
+		invSqrtH:         mustScalarAs(float32(1.0/math.Sqrt(float64(hidden))), actDtype),
+		gateEps:          mustScalarAs(1e-6, actDtype),
 		shards:           shards,
 		shardRows:        shardRows,
 		hostEmbedding:    hostTable,
 	}, nil
+}
+
+// computePLEHashesCPU computes exact n-gram XOR hashes on CPU with EOS boundary
+// masking, returning [B*L*numHeads] int32 global IDs and updating hist in place.
+func computePLEHashesCPU(tokens []int32, hist []int64, B, L, ngramSize, headsPerNGram int, eos int64, mult, offsets, moduli []int64) []int32 {
+	histW := ngramSize - 1
+	numHeads := histW * headsPerNGram
+	out := make([]int32, B*L*numHeads)
+	shifts := make([]int64, ngramSize)
+	joined := make([]int64, histW+L)
+
+	for b := 0; b < B; b++ {
+		hOff := b * histW
+		tOff := b * L
+		copy(joined[:histW], hist[hOff:hOff+histW])
+		for t := 0; t < L; t++ {
+			joined[histW+t] = int64(tokens[tOff+t])
+		}
+
+		for t := 0; t < L; t++ {
+			base := histW + t
+			shifts[0] = joined[base]
+			for k := 1; k < ngramSize; k++ {
+				val := joined[base-k]
+				for prev := 1; prev <= k; prev++ {
+					if joined[base-prev] == eos {
+						val = eos
+						break
+					}
+				}
+				shifts[k] = val
+			}
+
+			outBase := (b*L + t) * numHeads
+			head := 0
+			for ngram := 2; ngram <= ngramSize; ngram++ {
+				mix := shifts[0] * mult[0]
+				for k := 1; k < ngram; k++ {
+					mix ^= shifts[k] * mult[k]
+				}
+				for h := 0; h < headsPerNGram; h++ {
+					mod := moduli[head]
+					rem := mix % mod
+					if rem < 0 {
+						rem += mod
+					}
+					out[outBase+head] = int32(rem + offsets[head])
+					head++
+				}
+			}
+		}
+
+		// Advance rolling token history to trailing histW tokens.
+		copy(hist[hOff:hOff+histW], joined[L:L+histW])
+	}
+	return out
 }
 
 func (p *PLE) hashes(inputIDs, history *mlx.Array, cfg *Config) (*mlx.Array, *mlx.Array) {
@@ -195,35 +300,69 @@ func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
 	return result
 }
 
-func (p *PLE) Forward(hidden, inputIDs *mlx.Array, cache *layerCache, cfg *Config) *mlx.Array {
+func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDsCPU []int32, cache *layerCache, cfg *Config) *mlx.Array {
 	s := hidden.Shape()
 	B, L := s[0], s[1]
 	hc := int(cfg.HCCount)
 	H := int(cfg.HiddenSize)
 	streams := mlx.Reshape(hidden, B, L, hc, H)
 
-	var tokHist *mlx.Array
-	if cache != nil {
-		tokHist = cache.getPLETokenHistory(B)
+	var emb *mlx.Array
+	var tokens64 *mlx.Array
+	usedCPUHash := false
+
+	if p.hostEmbedding != nil && len(p.multCPU) > 0 && len(inputIDsCPU) == B*L {
+		var hist []int64
+		if cache != nil {
+			hist = cache.getPLETokenHistoryCPU(B)
+		} else {
+			hist = make([]int64, B*int(cfg.NGramSize-1))
+			for i := range hist {
+				hist[i] = cfg.EOSTokenID
+			}
+		}
+		numHeads := int((cfg.NGramSize - 1) * cfg.HeadsPerNGram)
+		ids := computePLEHashesCPU(
+			inputIDsCPU, hist, B, L,
+			int(cfg.NGramSize), int(cfg.HeadsPerNGram),
+			cfg.EOSTokenID, p.multCPU, p.offsetsCPU, p.moduliCPU,
+		)
+		emb = mlx.Reshape(p.hostEmbedding.lookupIDs(ids, []int{B, L, numHeads}), B, L, H)
+		usedCPUHash = true
 	} else {
-		tokHist = mlx.Full([]int{B, int(cfg.NGramSize - 1)}, p.eosBoundary, mlx.Int64)
+		var tokHist *mlx.Array
+		if cache != nil {
+			tokHist = cache.getPLETokenHistory(B)
+		} else {
+			tokHist = mlx.Full([]int{B, int(cfg.NGramSize - 1)}, p.eosBoundary, mlx.Int64)
+		}
+		var hashes *mlx.Array
+		hashes, tokens64 = p.hashes(inputIDs, tokHist, cfg)
+		emb = mlx.Reshape(p.lookup(hashes), B, L, H)
 	}
 
-	hashes, tokens64 := p.hashes(inputIDs, tokHist, cfg)
-	emb := mlx.Reshape(p.lookup(hashes), B, L, H)
+	key := p.normKey.Forward(ctx, mlx.Reshape(p.keyProj.Forward(emb), B, L, hc, H))
+	query := p.normQuery.Forward(ctx, streams)
 
-	key := mlx.Reshape(p.keyProj.Forward(emb), B, L, hc, H)
-	key = p.normKey.Forward(key)
-	query := p.normQuery.Forward(streams)
+	invSqrtH := p.invSqrtH
+	eps := p.gateEps
+	if invSqrtH.Dtype() != key.Dtype() {
+		invSqrtH = mlx.Astype(invSqrtH, key.Dtype())
+		eps = mlx.Astype(eps, key.Dtype())
+	}
+	valProj := p.valueProj.Forward(emb)
+	res, err := getCompiledPLEGate().Compute(ctx, key, query, invSqrtH, eps, valProj)
+	var value *mlx.Array
+	if err == nil && len(res) == 1 {
+		value = res[0]
+	} else {
+		gate := mlx.Multiply(mlx.SumAxis(mlx.Multiply(key, query), -1, false), invSqrtH)
+		gate = mlx.Multiply(mlx.Sqrt(mlx.Maximum(mlx.Abs(gate), eps)), mlx.Sign(gate))
+		gate = mlx.ExpandDims(mlx.Sigmoid(gate), -1)
+		value = mlx.Multiply(gate, mlx.ExpandDims(valProj, 2))
+	}
 
-	invSqrtH := mustScalarAs(float32(1.0/math.Sqrt(float64(H))), key.Dtype())
-	gate := mlx.Multiply(mlx.SumAxis(mlx.Multiply(key, query), -1, false), invSqrtH)
-	eps := mustScalarAs(1e-6, gate.Dtype())
-	gate = mlx.Multiply(mlx.Sqrt(mlx.Maximum(mlx.Abs(gate), eps)), mlx.Sign(gate))
-	gate = mlx.ExpandDims(mlx.Sigmoid(gate), -1)
-
-	value := mlx.Multiply(gate, mlx.ExpandDims(p.valueProj.Forward(emb), 2))
-	convInput := mlx.Reshape(p.normConv.Forward(value), B, L, hc*H)
+	convInput := mlx.Reshape(p.normConv.Forward(ctx, value), B, L, hc*H)
 
 	var convHist *mlx.Array
 	if cache != nil {
@@ -237,7 +376,11 @@ func (p *PLE) Forward(hidden, inputIDs *mlx.Array, cache *layerCache, cfg *Confi
 	conv = mlx.Reshape(silu(conv), B, L, hc, H)
 
 	if cache != nil {
-		cache.putPLEHistory(tokens64, convInput)
+		if usedCPUHash {
+			cache.putPLEConvHistory(convInput)
+		} else {
+			cache.putPLEHistory(tokens64, convInput)
+		}
 	}
 
 	out := mlx.Reshape(mlx.Add(value, conv), B, L, hc*H)

@@ -415,6 +415,12 @@ func (t *hostPLETable) lookup(globalIDs *mlx.Array) *mlx.Array {
 	if err != nil {
 		panic(fmt.Errorf("qwen4moe: read host PLE ids: %w", err))
 	}
+	return t.lookupIDs(ids, shape)
+}
+
+// lookupIDs performs zero-stall host mmap row lookup directly from CPU-computed
+// n-gram IDs, avoiding any mid-forward GPU synchronization or GPU->CPU readback.
+func (t *hostPLETable) lookupIDs(ids []int32, shape []int) *mlx.Array {
 
 	maxID := len(t.shards) * t.rows
 	order := make([]int, len(ids))

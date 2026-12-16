@@ -6,6 +6,7 @@ import (
 
 	"github.com/tmc/mlx-go/mlx"
 	"github.com/tmc/mlx-go/mlx/fast"
+	"github.com/tmc/mlx-go/mlx/nn"
 )
 
 // scalar / tensor helpers -----------------------------------------------------
@@ -59,11 +60,12 @@ func mustConcatAxis(arrays []*mlx.Array, axis int32) *mlx.Array {
 }
 
 func silu(x *mlx.Array) *mlx.Array {
-	return mlx.Multiply(x, mlx.Sigmoid(x))
+	return nn.SiLU(x)
 }
 
 func swiGLU(gate, up *mlx.Array) *mlx.Array {
-	return mlx.Multiply(silu(gate), up)
+	// nn.SwiGLU computes silu(gate) * up with compiled kernel fusion; note arg order (up, gate).
+	return nn.SwiGLU(up, gate)
 }
 
 // zeroCenteredRMSNorm stores (weight + 1) at load time and runs fast.RMSNorm.
@@ -328,9 +330,119 @@ func loadLinear(cfg *Config, tensors map[string]*mlx.Array, base string, expecte
 	l.bits = bits
 	l.mode = mode
 	if globalScale != nil {
-		l.globalScale = mlx.Astype(globalScale, mlx.Float32)
+		// Pre-cast globalScale to Bfloat16 (matches activation dtype) to avoid per-token Astype kernels.
+		l.globalScale = mlx.Astype(globalScale, mlx.Bfloat16)
 	}
 	return l, nil
+}
+
+// packedLinear fuses 2+ compatible linear projections sharing the same input x
+// into a single Matmul / QuantizedMatmul launch, then slices the output and
+// applies each slice's optional per-tensor globalScale.
+type packedLinear struct {
+	base    *linearLayer // combined projection with globalScale == nil
+	splits  []int        // cumulative output split offsets
+	gScales []*mlx.Array // per-slice globalScale (may contain nils)
+}
+
+func packLinears(layers ...*linearLayer) *packedLinear {
+	if len(layers) < 2 {
+		return nil
+	}
+	first := layers[0]
+	if first == nil || first.bias != nil || first.qbiases != nil {
+		return nil
+	}
+	isQuant := first.scales != nil
+	wCols := first.weight.Shape()[1]
+	sCols := 0
+	if isQuant {
+		sCols = first.scales.Shape()[1]
+	}
+
+	ws := make([]*mlx.Array, len(layers))
+	var ss []*mlx.Array
+	if isQuant {
+		ss = make([]*mlx.Array, len(layers))
+	}
+	splits := make([]int, len(layers))
+	gScales := make([]*mlx.Array, len(layers))
+	outTotal := 0
+
+	for i, l := range layers {
+		if l == nil || l.bias != nil || l.qbiases != nil {
+			return nil
+		}
+		if (l.scales != nil) != isQuant {
+			return nil
+		}
+		if l.weight.Shape()[1] != wCols || l.weight.Dtype() != first.weight.Dtype() {
+			return nil
+		}
+		if isQuant {
+			if l.groupSize != first.groupSize || l.bits != first.bits || l.mode != first.mode ||
+				l.scales.Shape()[1] != sCols || l.scales.Dtype() != first.scales.Dtype() {
+				return nil
+			}
+			ss[i] = l.scales
+		}
+		ws[i] = l.weight
+		gScales[i] = l.globalScale
+		outTotal += l.outDim
+		splits[i] = outTotal
+	}
+
+	combinedW := mustConcatAxis(ws, 0)
+	base := &linearLayer{
+		weight: combinedW,
+		outDim: outTotal,
+	}
+	if isQuant {
+		base.scales = mustConcatAxis(ss, 0)
+		base.groupSize = first.groupSize
+		base.bits = first.bits
+		base.mode = first.mode
+	} else {
+		base.weightT = mlx.Transpose(combinedW)
+	}
+	return &packedLinear{
+		base:    base,
+		splits:  splits,
+		gScales: gScales,
+	}
+}
+
+func (p *packedLinear) ForwardSplit(x *mlx.Array) []*mlx.Array {
+	y := p.base.Forward(x)
+	ys := y.Shape()
+	B, L := ys[0], ys[1]
+	out := make([]*mlx.Array, len(p.splits))
+	prev := 0
+	for i, end := range p.splits {
+		part := mlx.Slice(y, []int{0, 0, prev}, []int{B, L, end}, []int{1, 1, 1})
+		if gs := p.gScales[i]; gs != nil {
+			if gs.Dtype() != part.Dtype() {
+				gs = mlx.Astype(gs, part.Dtype())
+			}
+			part = mlx.Multiply(part, gs)
+		}
+		out[i] = part
+		prev = end
+	}
+	return out
+}
+
+func (p *packedLinear) ForwardRaw(x *mlx.Array) *mlx.Array {
+	return p.base.Forward(x)
+}
+
+func (p *packedLinear) hasGlobalScales() bool {
+	for _, gs := range p.gScales {
+		if gs != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *linearLayer) Forward(x *mlx.Array) *mlx.Array {
@@ -499,10 +611,10 @@ func loadExpertProjection(cfg *Config, tensors map[string]*mlx.Array, base strin
 			return nil, fmt.Errorf("expert tensor %q has %d global scales for %d experts", base, n, numExperts)
 		}
 		if n == numExperts && numExperts > 1 {
-			p.globalScale = mlx.Reshape(mlx.Astype(globalScale, mlx.Float32), numExperts)
+			p.globalScale = mlx.Reshape(mlx.Astype(globalScale, mlx.Bfloat16), numExperts)
 			p.globalScalePerExp = true
 		} else {
-			p.globalScale = mlx.Reshape(mlx.Astype(globalScale, mlx.Float32), 1)
+			p.globalScale = mlx.Reshape(mlx.Astype(globalScale, mlx.Bfloat16), 1)
 		}
 	}
 	return p, nil

@@ -1,17 +1,70 @@
 package qwen4moe
 
 import (
+	"context"
+	"sync"
+
 	"github.com/tmc/mlx-go/mlx"
+	mlxcompile "github.com/tmc/mlx-go/mlx/compile"
 )
 
+var (
+	moeCompileOnce  sync.Once
+	moeCombineComp  *mlxcompile.Compiled
+	moeRouterMu     sync.Mutex
+	moeRouterByTopK = make(map[int]*mlxcompile.Compiled)
+)
+
+func getCompiledMoECombine() *mlxcompile.Compiled {
+	moeCompileOnce.Do(func() {
+		moeCombineComp = mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
+			diff, scores, shared, sharedGate := in[0], in[1], in[2], in[3]
+			out := mlx.SumAxis(mlx.Multiply(diff, mlx.ExpandDims(scores, -1)), 2, false)
+			gatedShared := mlx.Multiply(shared, mlx.Sigmoid(sharedGate))
+			return []*mlx.Array{mlx.Add(out, gatedShared)}, nil
+		}, mlxcompile.WithShapeless(true))
+	})
+	return moeCombineComp
+}
+
+func getCompiledMoERouter(topK int) *mlxcompile.Compiled {
+	moeRouterMu.Lock()
+	defer moeRouterMu.Unlock()
+	if c, ok := moeRouterByTopK[topK]; ok {
+		return c
+	}
+	c := mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
+		logits := in[0]
+		s := logits.Shape()
+		B, L := s[0], s[1]
+		probs := mlx.SoftmaxAxis(logits, -1, true)
+		part := mlx.ArgpartitionAxis(mlx.Negative(probs), int32(topK-1), -1)
+		indices := mlx.Slice(part, []int{0, 0, 0}, []int{B, L, topK}, []int{1, 1, 1})
+		scores := mlx.TakeAlongAxis(probs, indices, -1)
+		scores = mlx.Divide(scores, mlx.SumAxis(scores, -1, true))
+		return []*mlx.Array{indices, scores}, nil
+	}, mlxcompile.WithShapeless(true))
+	moeRouterByTopK[topK] = c
+	return c
+}
+
 type denseMLP struct {
-	gateProj *linearLayer
-	upProj   *linearLayer
-	downProj *linearLayer
+	packedGateUp *packedLinear // fused gate_proj + up_proj when compatible
+	gateProj     *linearLayer
+	upProj       *linearLayer
+	downProj     *linearLayer
 }
 
 func (m *denseMLP) Forward(x *mlx.Array) *mlx.Array {
-	return m.downProj.Forward(swiGLU(m.gateProj.Forward(x), m.upProj.Forward(x)))
+	var gate, up *mlx.Array
+	if m.packedGateUp != nil {
+		parts := m.packedGateUp.ForwardSplit(x)
+		gate, up = parts[0], parts[1]
+	} else {
+		gate = m.gateProj.Forward(x)
+		up = m.upProj.Forward(x)
+	}
+	return m.downProj.Forward(swiGLU(gate, up))
 }
 
 type sparseMoE struct {
@@ -52,30 +105,41 @@ func loadSparseMoE(cfg *Config, tensors map[string]*mlx.Array, prefix string) (*
 	if err != nil {
 		return nil, err
 	}
+
+	shared := &denseMLP{downProj: sDown}
+	if packed := packLinears(sGate, sUp); packed != nil {
+		shared.packedGateUp = packed
+	} else {
+		shared.gateProj = sGate
+		shared.upProj = sUp
+	}
+
 	return &sparseMoE{
 		gate:       gate,
 		gateUp:     gateUp,
 		down:       down,
 		sharedGate: sharedGate,
-		shared: &denseMLP{
-			gateProj: sGate,
-			upProj:   sUp,
-			downProj: sDown,
-		},
+		shared:     shared,
 	}, nil
 }
 
-func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
+func (m *sparseMoE) Forward(ctx context.Context, x *mlx.Array, cfg *Config) *mlx.Array {
 	s := x.Shape()
 	B, L := s[0], s[1]
 	hidden := int(cfg.HiddenSize)
 	topK := int(cfg.NumExpertsPerTok)
 
-	probs := mlx.SoftmaxAxis(m.gate.Forward(x), -1, true)
-	part := mlx.ArgpartitionAxis(mlx.Negative(probs), int32(topK-1), -1)
-	indices := mlx.Slice(part, []int{0, 0, 0}, []int{B, L, topK}, []int{1, 1, 1})
-	scores := mlx.TakeAlongAxis(probs, indices, -1)
-	scores = mlx.Divide(scores, mlx.SumAxis(scores, -1, true))
+	routerLogits := m.gate.Forward(x)
+	var indices, scores *mlx.Array
+	if res, err := getCompiledMoERouter(topK).Compute(ctx, routerLogits); err == nil && len(res) == 2 {
+		indices, scores = res[0], res[1]
+	} else {
+		probs := mlx.SoftmaxAxis(routerLogits, -1, true)
+		part := mlx.ArgpartitionAxis(mlx.Negative(probs), int32(topK-1), -1)
+		indices = mlx.Slice(part, []int{0, 0, 0}, []int{B, L, topK}, []int{1, 1, 1})
+		scores = mlx.TakeAlongAxis(probs, indices, -1)
+		scores = mlx.Divide(scores, mlx.SumAxis(scores, -1, true))
+	}
 
 	nTok := B * L
 	xFlat := mlx.Reshape(x, nTok, 1, 1, hidden)
@@ -106,9 +170,12 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 		down = mlx.SqueezeAxis(down, 2)
 	}
 	diff := mlx.Reshape(down, B, L, topK, hidden)
-	out := mlx.SumAxis(mlx.Multiply(diff, mlx.ExpandDims(scores, -1)), 2, false)
 
 	shared := m.shared.Forward(x)
-	shared = mlx.Multiply(shared, mlx.Sigmoid(m.sharedGate.Forward(x)))
-	return mlx.Add(out, shared)
+	sharedGate := m.sharedGate.Forward(x)
+	if res, err := getCompiledMoECombine().Compute(ctx, diff, scores, shared, sharedGate); err == nil && len(res) == 1 {
+		return res[0]
+	}
+	out := mlx.SumAxis(mlx.Multiply(diff, mlx.ExpandDims(scores, -1)), 2, false)
+	return mlx.Add(out, mlx.Multiply(shared, mlx.Sigmoid(sharedGate)))
 }
