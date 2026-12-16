@@ -222,6 +222,24 @@ func TestOpenHostPLETablesFromSafetensors(t *testing.T) {
 	if len(skipped) != int(cfg.SplitNGramParts)*3 {
 		t.Fatalf("expected %d skipped PLE tensors, got %d", int(cfg.SplitNGramParts)*3, len(skipped))
 	}
+
+	// Verify parallel gatherRows + hot-row cache hits + duplicate ID handling under -race.
+	reqIDs := []int32{0, 5, 10, 15, 2, 7, 12, 1, 5, 10, 0, 15}
+	g1 := tbl.gatherRows(reqIDs, []int{1, 1, len(reqIDs)})
+	g2 := tbl.gatherRows(reqIDs, []int{1, 1, len(reqIDs)})
+	if len(g1.weights) != len(reqIDs)*16 || len(g1.scales) != len(reqIDs)*8 || len(g1.gsVals) != len(reqIDs) {
+		t.Fatalf("unexpected gathered lengths: w=%d s=%d gs=%d", len(g1.weights), len(g1.scales), len(g1.gsVals))
+	}
+	for i := range g1.weights {
+		if g1.weights[i] != g2.weights[i] {
+			t.Fatalf("cache hit weight mismatch at %d", i)
+		}
+	}
+	for i := range g1.gsVals {
+		if g1.gsVals[i] != 0.25 {
+			t.Fatalf("expected gsVals[%d]=0.25, got %v", i, g1.gsVals[i])
+		}
+	}
 }
 
 func TestComputePLEHashesCPU(t *testing.T) {

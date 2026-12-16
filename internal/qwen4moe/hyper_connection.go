@@ -21,6 +21,26 @@ type streamNormCfgKey struct {
 	epsBits uint32
 }
 
+type hcSiLUCfgKey struct {
+	dt    mlx.Dtype
+	b, l  int
+	d     int
+	count int
+}
+
+type hcMixCfgKey struct {
+	dt    mlx.Dtype
+	b, l  int
+	c, h  int
+}
+
+type hcInjectCfgKey struct {
+	dt    mlx.Dtype
+	ldt   mlx.Dtype
+	b, l  int
+	c, h  int
+}
+
 var (
 	hcCompileOnce    sync.Once
 	hcSiLUComp       *mlxcompile.Compiled
@@ -32,7 +52,168 @@ var (
 	streamNormErr    error
 	streamNormCfgMu  sync.RWMutex
 	streamNormCfgMap = make(map[streamNormCfgKey]*fast.KernelConfig)
+
+	hcMetalOnce    sync.Once
+	hcSiLUKern     *fast.Kernel
+	hcMixKern      *fast.Kernel
+	hcInjectKern   *fast.Kernel
+	hcMetalErr     error
+	hcSiLUCfgMu    sync.RWMutex
+	hcSiLUCfgMap   = make(map[hcSiLUCfgKey]*fast.KernelConfig)
+	hcMixCfgMu     sync.RWMutex
+	hcMixCfgMap    = make(map[hcMixCfgKey]*fast.KernelConfig)
+	hcInjectCfgMu  sync.RWMutex
+	hcInjectCfgMap = make(map[hcInjectCfgKey]*fast.KernelConfig)
 )
+
+func initHCMetalKernels() error {
+	hcMetalOnce.Do(func() {
+		const siluSrc = `
+uint idx = thread_position_in_grid.x;
+if (idx >= uint(Total)) return;
+float v = float(x[idx]) * as_type<float>(int(RecipC));
+float sig = 1.0f / (1.0f + metal::exp(-v));
+out[idx] = static_cast<T>(v * sig);
+`
+		hcSiLUKern, hcMetalErr = fast.MetalKernelWithHeader("qwen4_hc_silu", []string{"x"}, []string{"out"}, siluSrc, "", true, false)
+		if hcMetalErr != nil {
+			return
+		}
+		const mixSrc = `
+uint idx = thread_position_in_grid.x;
+uint total = uint(BL) * uint(H);
+if (idx >= total) return;
+uint tok = idx / uint(H);
+uint h = idx % uint(H);
+size_t base = size_t(tok) * uint(C) * uint(H) + h;
+float acc = 0.0f;
+for (uint c = 0; c < uint(C); ++c) {
+  float m = float(mix[base + c * uint(H)]);
+  float sig = 1.0f / (1.0f + metal::exp(-m));
+  acc += float(streams[base + c * uint(H)]) * sig;
+}
+out[idx] = static_cast<T>(acc * as_type<float>(int(RecipC)));
+`
+		hcMixKern, hcMetalErr = fast.MetalKernelWithHeader("qwen4_hc_mix", []string{"streams", "mix"}, []string{"out"}, mixSrc, "", true, false)
+		if hcMetalErr != nil {
+			return
+		}
+		const injectSrc = `
+uint idx = thread_position_in_grid.x;
+uint total = uint(BL) * uint(C) * uint(H);
+if (idx >= total) return;
+uint h = idx % uint(H);
+uint rem = idx / uint(H);
+uint c = rem % uint(C);
+uint tok = rem / uint(C);
+float l = float(logits[tok * uint(C) + c]) * as_type<float>(int(RecipC));
+float w = 2.0f / (1.0f + metal::exp(-l));
+float res = float(residual[idx]) + w * float(branch[tok * uint(H) + h]);
+out[idx] = static_cast<T>(res);
+`
+		hcInjectKern, hcMetalErr = fast.MetalKernelWithHeader("qwen4_hc_inject", []string{"residual", "branch", "logits"}, []string{"out"}, injectSrc, "", true, false)
+	})
+	return hcMetalErr
+}
+
+func hcSiLUMetal(x *mlx.Array, b, l, d, count int) *mlx.Array {
+	dt := x.Dtype()
+	if dt != mlx.Bfloat16 && dt != mlx.Float16 && dt != mlx.Float32 {
+		return nil
+	}
+	if initHCMetalKernels() != nil || hcSiLUKern == nil {
+		return nil
+	}
+	key := hcSiLUCfgKey{dt: dt, b: b, l: l, d: d, count: count}
+	hcSiLUCfgMu.RLock()
+	kc := hcSiLUCfgMap[key]
+	hcSiLUCfgMu.RUnlock()
+	if kc == nil {
+		total := b * l * d
+		grid := ((total + 255) / 256) * 256
+		kc = hcSiLUKern.NewConfig(
+			[3]int{grid, 1, 1},
+			[3]int{256, 1, 1},
+			[][]int{{b, l, d}},
+			[]mlx.Dtype{dt},
+			fast.Dtype("T", dt),
+			fast.Int("Total", total),
+			fast.Int("RecipC", int(int32(math.Float32bits(1.0/float32(count))))),
+		)
+		hcSiLUCfgMu.Lock()
+		hcSiLUCfgMap[key] = kc
+		hcSiLUCfgMu.Unlock()
+	}
+	return hcSiLUKern.ApplyConfig1(kc, []*mlx.Array{x})
+}
+
+func hcMixMetal(streams, mix *mlx.Array, b, l, c, h int) *mlx.Array {
+	dt := streams.Dtype()
+	if (dt != mlx.Bfloat16 && dt != mlx.Float16 && dt != mlx.Float32) || mix.Dtype() != dt {
+		return nil
+	}
+	if initHCMetalKernels() != nil || hcMixKern == nil {
+		return nil
+	}
+	key := hcMixCfgKey{dt: dt, b: b, l: l, c: c, h: h}
+	hcMixCfgMu.RLock()
+	kc := hcMixCfgMap[key]
+	hcMixCfgMu.RUnlock()
+	if kc == nil {
+		total := b * l * h
+		grid := ((total + 255) / 256) * 256
+		kc = hcMixKern.NewConfig(
+			[3]int{grid, 1, 1},
+			[3]int{256, 1, 1},
+			[][]int{{b, l, h}},
+			[]mlx.Dtype{dt},
+			fast.Dtype("T", dt),
+			fast.Int("BL", b*l),
+			fast.Int("C", c),
+			fast.Int("H", h),
+			fast.Int("RecipC", int(int32(math.Float32bits(1.0/float32(c))))),
+		)
+		hcMixCfgMu.Lock()
+		hcMixCfgMap[key] = kc
+		hcMixCfgMu.Unlock()
+	}
+	return hcMixKern.ApplyConfig1(kc, []*mlx.Array{streams, mix})
+}
+
+func hcInjectMetal(residual, branch, logits *mlx.Array, b, l, c, h int) *mlx.Array {
+	dt := residual.Dtype()
+	ldt := logits.Dtype()
+	if (dt != mlx.Bfloat16 && dt != mlx.Float16 && dt != mlx.Float32) || branch.Dtype() != dt ||
+		(ldt != mlx.Bfloat16 && ldt != mlx.Float16 && ldt != mlx.Float32) {
+		return nil
+	}
+	if initHCMetalKernels() != nil || hcInjectKern == nil {
+		return nil
+	}
+	key := hcInjectCfgKey{dt: dt, ldt: ldt, b: b, l: l, c: c, h: h}
+	hcInjectCfgMu.RLock()
+	kc := hcInjectCfgMap[key]
+	hcInjectCfgMu.RUnlock()
+	if kc == nil {
+		total := b * l * c * h
+		grid := ((total + 255) / 256) * 256
+		kc = hcInjectKern.NewConfig(
+			[3]int{grid, 1, 1},
+			[3]int{256, 1, 1},
+			[][]int{{b, l, c * h}},
+			[]mlx.Dtype{dt},
+			fast.Dtype("T", dt),
+			fast.Int("BL", b*l),
+			fast.Int("C", c),
+			fast.Int("H", h),
+			fast.Int("RecipC", int(int32(math.Float32bits(1.0/float32(c))))),
+		)
+		hcInjectCfgMu.Lock()
+		hcInjectCfgMap[key] = kc
+		hcInjectCfgMu.Unlock()
+	}
+	return hcInjectKern.ApplyConfig1(kc, []*mlx.Array{residual, branch, logits})
+}
 
 func getStreamRMSNormMetalKernel() (*fast.Kernel, error) {
 	streamNormOnce.Do(func() {
@@ -322,9 +503,10 @@ func expandStreams(x *mlx.Array, cfg *Config) *mlx.Array {
 
 // Prepare reduces the multi-stream residual into a single branch input.
 func (h *hyperConnection) Prepare(ctx context.Context, residual *mlx.Array, cfg *Config) (*mlx.Array, hyperConnectionState) {
-	initHCCompiled()
 	s := residual.Shape()
 	B, L := s[0], s[1]
+	hc := int(cfg.HCCount)
+	H := int(cfg.HiddenSize)
 	normed := h.norm.Forward(ctx, residual)
 
 	var down, inject *mlx.Array
@@ -335,44 +517,58 @@ func (h *hyperConnection) Prepare(ctx context.Context, residual *mlx.Array, cfg 
 		down = h.inputMixDown.Forward(normed)
 	}
 
-	count := h.countFor(down.Dtype())
-	var mixHidden *mlx.Array
-	if useSubgraphCompile() {
-		if res, err := hcSiLUComp.Compute(ctx, down, count); err == nil && len(res) == 1 {
-			mixHidden = res[0]
-		}
-	}
+	dDim := down.Shape()[2]
+	mixHidden := hcSiLUMetal(down, B, L, dDim, hc)
 	if mixHidden == nil {
-		mixHidden = silu(mlx.Divide(down, count))
-	}
-
-	mix := mlx.Reshape(h.inputMixUp.Forward(mixHidden), B, L, int(cfg.HCCount), int(cfg.HiddenSize))
-	streams := mlx.Reshape(normed, B, L, int(cfg.HCCount), int(cfg.HiddenSize))
-
-	var branch *mlx.Array
-	if useSubgraphCompile() {
-		if res, err := hcMixComp.Compute(ctx, streams, mix, count); err == nil && len(res) == 1 {
-			branch = res[0]
+		initHCCompiled()
+		count := h.countFor(down.Dtype())
+		if useSubgraphCompile() {
+			if res, err := hcSiLUComp.Compute(ctx, down, count); err == nil && len(res) == 1 {
+				mixHidden = res[0]
+			}
+		}
+		if mixHidden == nil {
+			mixHidden = silu(mlx.Divide(down, count))
 		}
 	}
+
+	mixFlat := h.inputMixUp.Forward(mixHidden)
+	branch := hcMixMetal(normed, mixFlat, B, L, hc, H)
 	if branch == nil {
-		branch = mlx.Divide(mlx.SumAxis(mlx.Multiply(streams, mlx.Sigmoid(mix)), 2, false), count)
+		initHCCompiled()
+		count := h.countFor(down.Dtype())
+		mix := mlx.Reshape(mixFlat, B, L, hc, H)
+		streams := mlx.Reshape(normed, B, L, hc, H)
+		if useSubgraphCompile() {
+			if res, err := hcMixComp.Compute(ctx, streams, mix, count); err == nil && len(res) == 1 {
+				branch = res[0]
+			}
+		}
+		if branch == nil {
+			branch = mlx.Divide(mlx.SumAxis(mlx.Multiply(streams, mlx.Sigmoid(mix)), 2, false), count)
+		}
 	}
 	return branch, hyperConnectionState{residual: residual, normed: normed, inject: inject}
 }
 
 // Inject broadcasts a branch output back into the multi-stream residual.
 func (h *hyperConnection) Inject(ctx context.Context, state hyperConnectionState, branch *mlx.Array, cfg *Config) *mlx.Array {
-	initHCCompiled()
 	s := branch.Shape()
 	B, L := s[0], s[1]
+	hc := int(cfg.HCCount)
+	H := int(cfg.HiddenSize)
 	logits := state.inject
 	if logits == nil {
 		logits = h.blockInject.Forward(state.normed)
 	}
+	if out := hcInjectMetal(state.residual, branch, logits, B, L, hc, H); out != nil {
+		return out
+	}
+
+	initHCCompiled()
 	count := h.countFor(logits.Dtype())
 	two := h.twoFor(logits.Dtype())
-	residual := mlx.Reshape(state.residual, B, L, int(cfg.HCCount), int(cfg.HiddenSize))
+	residual := mlx.Reshape(state.residual, B, L, hc, H)
 
 	var out *mlx.Array
 	if useSubgraphCompile() {
@@ -385,7 +581,7 @@ func (h *hyperConnection) Inject(ctx context.Context, state hyperConnectionState
 		update := mlx.Multiply(mlx.ExpandDims(weight, -1), mlx.ExpandDims(branch, -2))
 		out = mlx.Add(residual, update)
 	}
-	return mlx.Reshape(out, B, L, int(cfg.HCCount*cfg.HiddenSize))
+	return mlx.Reshape(out, B, L, hc*H)
 }
 
 // Reduce applies the final stream reduction mixer before LMHead.

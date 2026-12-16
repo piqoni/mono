@@ -57,8 +57,12 @@ func (m *Model) tryLoadMTP(weights map[string]*mlx.Array) (*MTPHead, error) {
 		return nil, err
 	}
 
-	// Match Ollama's Qwen4 MTP head: share the full-precision target lm_head for
-	// higher draft acceptance (avoids 4-bit quantization loss + ~250 MB extra RAM).
+	// Quantize 8-bit MXFP8/affine lm_head to 4-bit affine for MTP drafting (halves
+	// draft unembed bandwidth from ~510 MB to ~255 MB; target still verifies with full lm_head).
+	draftHead := m.lmHead
+	if os.Getenv("MONO_DRAFT_HEAD_8BIT") != "1" {
+		draftHead = m.buildDraftHead()
+	}
 	return &MTPHead{
 		embeddingNorm: embNorm,
 		hiddenNorm:    hidNorm,
@@ -66,7 +70,7 @@ func (m *Model) tryLoadMTP(weights map[string]*mlx.Array) (*MTPHead, error) {
 		fcHidden:      fcHid,
 		mixer:         mixer,
 		layer:         layer,
-		draftHead:     m.lmHead,
+		draftHead:     draftHead,
 	}, nil
 }
 

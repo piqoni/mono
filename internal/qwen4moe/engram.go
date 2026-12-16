@@ -315,7 +315,55 @@ func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
 	return result
 }
 
-func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDsCPU []int32, cache *layerCache, cfg *Config, captureSpec bool) *mlx.Array {
+type plePrefetchResult struct {
+	gathered     gatheredPLERows
+	tokWindowCPU []int64
+}
+
+// startHostPrefetch computes n-gram hashes and starts gathering host-mmap NVFP4 rows
+// on a background goroutine (pure Go, zero MLX calls) so disk/cache I/O overlaps
+// with earlier transformer layers.
+func (p *PLE) startHostPrefetch(inputIDsCPU []int32, B, L int, cache *layerCache, cfg *Config, captureSpec bool) <-chan plePrefetchResult {
+	if p == nil || p.hostEmbedding == nil || len(p.multCPU) == 0 || len(inputIDsCPU) != B*L {
+		return nil
+	}
+	var hist []int64
+	if cache != nil {
+		hist = cache.getPLETokenHistoryCPU(B)
+	} else {
+		hist = make([]int64, B*int(cfg.NGramSize-1))
+		for i := range hist {
+			hist[i] = cfg.EOSTokenID
+		}
+	}
+	var tokWindowCPU []int64
+	if captureSpec && L > 1 && cache != nil {
+		histW := int(cfg.NGramSize - 1)
+		tokWindowCPU = make([]int64, B*(histW+L))
+		histCopy := append([]int64(nil), hist...)
+		for b := 0; b < B; b++ {
+			copy(tokWindowCPU[b*(histW+L):b*(histW+L)+histW], hist[b*histW:(b+1)*histW])
+			for t := 0; t < L; t++ {
+				tokWindowCPU[b*(histW+L)+histW+t] = int64(inputIDsCPU[b*L+t])
+			}
+		}
+		hist = histCopy
+	}
+	numHeads := int((cfg.NGramSize - 1) * cfg.HeadsPerNGram)
+	ids := computePLEHashesCPU(
+		inputIDsCPU, hist, B, L,
+		int(cfg.NGramSize), int(cfg.HeadsPerNGram),
+		cfg.EOSTokenID, p.multCPU, p.offsetsCPU, p.moduliCPU,
+	)
+	ch := make(chan plePrefetchResult, 1)
+	go func() {
+		g := p.hostEmbedding.gatherRows(ids, []int{B, L, numHeads})
+		ch <- plePrefetchResult{gathered: g, tokWindowCPU: tokWindowCPU}
+	}()
+	return ch
+}
+
+func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDsCPU []int32, prefetched <-chan plePrefetchResult, cache *layerCache, cfg *Config, captureSpec bool) *mlx.Array {
 	s := hidden.Shape()
 	B, L := s[0], s[1]
 	hc := int(cfg.HCCount)
@@ -328,7 +376,12 @@ func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDs
 	var tokWindowCPU []int64
 	usedCPUHash := false
 
-	if p.hostEmbedding != nil && len(p.multCPU) > 0 && len(inputIDsCPU) == B*L {
+	if prefetched != nil {
+		res := <-prefetched
+		tokWindowCPU = res.tokWindowCPU
+		emb = mlx.Reshape(p.hostEmbedding.uploadGathered(res.gathered), B, L, H)
+		usedCPUHash = true
+	} else if p.hostEmbedding != nil && len(p.multCPU) > 0 && len(inputIDsCPU) == B*L {
 		var hist []int64
 		if cache != nil {
 			hist = cache.getPLETokenHistoryCPU(B)

@@ -37,11 +37,11 @@ const (
 	// prefillChunkSize caps how many prompt tokens are pushed through all layers
 	// at once so peak MoE/attention activation memory stays bounded on unified memory.
 	prefillChunkSize = 128
-	// layerEvalChunk mirrors Ollama's forwardDispatchChunk=4: during prefill we
-	// synchronize every 4 layers so temporary MoE activations are released before
-	// building the next group; during decode we AsyncEval every 4 layers to
-	// overlap host graph construction with Metal GPU execution.
+	// layerEvalChunk synchronizes every 4 layers during prefill when PLE is GPU-resident.
 	layerEvalChunk = 4
+	// decodeAsyncChunk dispatches every 8 layers during decode/verify using
+	// AsyncEvalOneFast so Metal stays fed while minimizing graph-dispatch CPU overhead.
+	decodeAsyncChunk = 8
 )
 
 // Model implements models.LanguageModel, models.CacheBuilder, and models.MapWeightLoader
@@ -491,6 +491,35 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 	var comp VerifyComponentTimings
 	comp.PLEWaitDur = m.lastVerify.PLEWaitDur
 
+	// Kick off host-backed PLE mmap gathers for ALL PLE layers concurrently BEFORE
+	// Layer 0 starts so Layer 14's I/O overlaps completely with Layers 0..13!
+	var plePrefetches map[int]<-chan plePrefetchResult
+	if len(m.hostPLE) > 0 && len(inputIDsCPU) == B*L {
+		for i, layer := range m.layers {
+			if layer != nil && layer.PLE != nil {
+				var lc *layerCache
+				if layerCaches != nil {
+					lc = layerCaches[i]
+				}
+				if ch := layer.PLE.startHostPrefetch(inputIDsCPU, B, L, lc, m.cfg, captureSpec); ch != nil {
+					if plePrefetches == nil {
+						plePrefetches = make(map[int]<-chan plePrefetchResult, len(m.hostPLE))
+					}
+					plePrefetches[i] = ch
+				}
+			}
+		}
+		if len(plePrefetches) > 0 {
+			defer func() {
+				for _, ch := range plePrefetches {
+					if ch != nil {
+						<-ch
+					}
+				}
+			}()
+		}
+	}
+
 	emb := m.embed.Forward(inputs)
 	m.lastActDtype = emb.Dtype()
 	rope := newRopeTables(m.ropeConst, m.cfg, B, L, offset, emb.Dtype())
@@ -507,7 +536,12 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 			if profComp {
 				t0 = time.Now()
 			}
-			hidden = mlx.Add(hidden, layer.PLE.Forward(ctx, hidden, inputs, inputIDsCPU, lc, m.cfg, captureSpec))
+			var pf <-chan plePrefetchResult
+			if plePrefetches != nil {
+				pf = plePrefetches[i]
+				delete(plePrefetches, i)
+			}
+			hidden = mlx.Add(hidden, layer.PLE.Forward(ctx, hidden, inputs, inputIDsCPU, pf, lc, m.cfg, captureSpec))
 			if profComp {
 				comp.PLECompDur += time.Since(t0)
 			}
@@ -558,10 +592,10 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 
 		// Commit layer groups to keep Metal command buffer peak memory low during large
 		// prefills (only needed when PLE is GPU-resident and memory is tight), and
-		// overlap host build with GPU execution via AsyncEval during decode/verify.
-		if (i+1)%layerEvalChunk == 0 && i+1 < len(m.layers) {
+		// overlap host build with GPU execution via AsyncEvalOneFast during decode/verify.
+		if i+1 < len(m.layers) {
 			if isLargePrefill {
-				if len(m.hostPLE) == 0 {
+				if len(m.hostPLE) == 0 && (i+1)%layerEvalChunk == 0 {
 					evalBuf = evalBuf[:0]
 					evalBuf = append(evalBuf, hidden)
 					startLayer := i + 1 - layerEvalChunk
@@ -574,13 +608,13 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 						panic(fmt.Errorf("qwen4moe: prefill eval layer %d: %w", i, err))
 					}
 				}
-			} else if offset > 0 && !noAsyncEval {
+			} else if offset > 0 && !noAsyncEval && (i+1)%decodeAsyncChunk == 0 {
 				if profComp {
 					tA := time.Now()
-					_ = mlx.AsyncEval(hidden)
+					_ = mlx.AsyncEvalOneFast(hidden)
 					comp.AsyncDur += time.Since(tA)
 				} else {
-					_ = mlx.AsyncEval(hidden)
+					_ = mlx.AsyncEvalOneFast(hidden)
 				}
 			}
 		}

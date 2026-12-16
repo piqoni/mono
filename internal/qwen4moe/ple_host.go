@@ -10,9 +10,11 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"syscall"
+	"sync"
+	"unsafe"
 
 	"github.com/tmc/mlx-go/mlx"
+	"golang.org/x/sys/unix"
 )
 
 var errHostPLEUnsupported = errors.New("host-backed PLE requires NVFP4 uint32/uint8 shards")
@@ -71,7 +73,6 @@ func readSafetensorsHeader(path string) (*safetensorsFileIndex, error) {
 }
 
 type mmapFile struct {
-	f    *os.File
 	data []byte
 }
 
@@ -80,22 +81,24 @@ func openMmapFile(path string) (*mmapFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+
 	info, err := f.Stat()
 	if err != nil {
-		_ = f.Close()
 		return nil, err
 	}
 	size := int(info.Size())
 	if size <= 0 {
-		_ = f.Close()
 		return nil, fmt.Errorf("empty file %s", path)
 	}
-	data, err := syscall.Mmap(int(f.Fd()), 0, size, syscall.PROT_READ, syscall.MAP_SHARED)
+	data, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ, unix.MAP_SHARED)
 	if err != nil {
-		_ = f.Close()
 		return nil, fmt.Errorf("mmap %s: %w", path, err)
 	}
-	return &mmapFile{f: f, data: data}, nil
+	// PLE n-gram row IDs are hashed uniformly across the 15+ GB table. Disabling
+	// sequential readahead stops macOS from faulting 256 KB per 64-byte row read.
+	_ = unix.Madvise(data, unix.MADV_RANDOM)
+	return &mmapFile{data: data}, nil
 }
 
 func (m *mmapFile) slice(start, end int64) ([]byte, error) {
@@ -109,23 +112,12 @@ func (m *mmapFile) slice(start, end int64) ([]byte, error) {
 }
 
 func (m *mmapFile) Close() error {
-	if m == nil {
+	if m == nil || m.data == nil {
 		return nil
 	}
-	var firstErr error
-	if m.data != nil {
-		if err := syscall.Munmap(m.data); err != nil {
-			firstErr = err
-		}
-		m.data = nil
-	}
-	if m.f != nil {
-		if err := m.f.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		m.f = nil
-	}
-	return firstErr
+	err := unix.Munmap(m.data)
+	m.data = nil
+	return err
 }
 
 type hostPLEShard struct {
@@ -161,6 +153,14 @@ func (s *hostPLEShard) close() error {
 	return firstErr
 }
 
+// pleRowCacheSlots is the direct-mapped in-RAM hot-row cache size per PLE layer
+// (131,072 slots * 72 bytes = ~9.5 MB/layer). Zipfian n-grams hit RAM in ~15ns
+// with zero page faults or disk I/O.
+const (
+	pleRowCacheSlots = 131072
+	pleRowCacheMask  = pleRowCacheSlots - 1
+)
+
 // hostPLETable keeps Qwen4's large NVFP4 n-gram embedding shards memory-mapped
 // on the host instead of consuming multiple GB of Metal GPU RAM.
 type hostPLETable struct {
@@ -168,6 +168,19 @@ type hostPLETable struct {
 	rows           int
 	rowWidth       int
 	hasGlobalScale bool
+
+	// Direct-mapped hot-row cache (single-owner per table, populated lazily).
+	cacheInit    bool
+	cacheIDs     []int32
+	cacheWeights []uint32
+	cacheScales  []uint8
+}
+
+type gatheredPLERows struct {
+	weights []uint32
+	scales  []uint8
+	gsVals  []float32
+	shape   []int
 }
 
 func (t *hostPLETable) close() error {
@@ -421,71 +434,146 @@ func (t *hostPLETable) lookup(globalIDs *mlx.Array) *mlx.Array {
 // lookupIDs performs zero-stall host mmap row lookup directly from CPU-computed
 // n-gram IDs, avoiding any mid-forward GPU synchronization or GPU->CPU readback.
 func (t *hostPLETable) lookupIDs(ids []int32, shape []int) *mlx.Array {
+	return t.uploadGathered(t.gatherRows(ids, shape))
+}
 
+func (t *hostPLETable) ensureRowCache(weightCols, scaleCols int) {
+	if t.cacheInit {
+		return
+	}
+	t.cacheIDs = make([]int32, pleRowCacheSlots)
+	for i := range t.cacheIDs {
+		t.cacheIDs[i] = -1
+	}
+	t.cacheWeights = make([]uint32, pleRowCacheSlots*weightCols)
+	t.cacheScales = make([]uint8, pleRowCacheSlots*scaleCols)
+	t.cacheInit = true
+}
+
+func pleCacheSlot(id int32) int {
+	return int(uint32(id)*2654435761) & pleRowCacheMask
+}
+
+func copyBytesToUint32(dst []uint32, src []byte) {
+	// Apple Silicon (arm64) and amd64 are little-endian: direct byte copy avoids
+	// per-word LittleEndian.Uint32 bounds checks and stalls.
+	dstBytes := unsafe.Slice((*byte)(unsafe.Pointer(&dst[0])), len(dst)*4)
+	copy(dstBytes, src)
+}
+
+// gatherRows fetches requested NVFP4 rows using the in-RAM hot-row cache and
+// concurrent MADV_RANDOM mmap reads on cache misses. Pure Go (no MLX API calls),
+// so it is safe to run in a background goroutine overlapped with GPU execution.
+func (t *hostPLETable) gatherRows(ids []int32, shape []int) gatheredPLERows {
 	maxID := len(t.shards) * t.rows
-	order := make([]int, len(ids))
+	weightCols := t.shards[0].weightCols
+	scaleCols := t.shards[0].scaleCols
+	t.ensureRowCache(weightCols, scaleCols)
+
+	weights := make([]uint32, len(ids)*weightCols)
+	scales := make([]uint8, len(ids)*scaleCols)
+
+	type missEntry struct {
+		outIdx int
+		id     int32
+	}
+	var misses []missEntry
+
+	// 1. Fast path: satisfy hot n-grams directly from L3/DRAM cache.
 	for i, id := range ids {
 		if id < 0 || int(id) >= maxID {
 			panic(fmt.Sprintf("qwen4moe: PLE row ID %d outside [0,%d)", id, maxID))
 		}
-		order[i] = i
-	}
-	sort.Slice(order, func(i, j int) bool {
-		return ids[order[i]] < ids[order[j]]
-	})
-
-	weightCols := t.shards[0].weightCols
-	scaleCols := t.shards[0].scaleCols
-	weights := make([]uint32, len(ids)*weightCols)
-	scales := make([]uint8, len(ids)*scaleCols)
-
-	prevID := int32(-1)
-	prevOut := -1
-	for _, outIdx := range order {
-		id := ids[outIdx]
-		wDst := weights[outIdx*weightCols : (outIdx+1)*weightCols]
-		sDst := scales[outIdx*scaleCols : (outIdx+1)*scaleCols]
-		if id == prevID {
-			copy(wDst, weights[prevOut*weightCols:(prevOut+1)*weightCols])
-			copy(sDst, scales[prevOut*scaleCols:(prevOut+1)*scaleCols])
-			continue
+		slot := pleCacheSlot(id)
+		if t.cacheIDs[slot] == id {
+			copy(weights[i*weightCols:(i+1)*weightCols], t.cacheWeights[slot*weightCols:(slot+1)*weightCols])
+			copy(scales[i*scaleCols:(i+1)*scaleCols], t.cacheScales[slot*scaleCols:(slot+1)*scaleCols])
+		} else {
+			misses = append(misses, missEntry{outIdx: i, id: id})
 		}
-
-		shard := t.shards[int(id)/t.rows]
-		row := int64(int(id) % t.rows)
-		wRowBytes := int64(weightCols * 4)
-		wBytes, err := shard.weightMap.slice(shard.weightStart+row*wRowBytes, shard.weightStart+(row+1)*wRowBytes)
-		if err != nil {
-			panic(fmt.Errorf("qwen4moe: read PLE weight row %d: %w", id, err))
-		}
-		for i := 0; i < weightCols; i++ {
-			wDst[i] = binary.LittleEndian.Uint32(wBytes[i*4:])
-		}
-		sRowBytes := int64(scaleCols)
-		sBytes, err := shard.scaleMap.slice(shard.scaleStart+row*sRowBytes, shard.scaleStart+(row+1)*sRowBytes)
-		if err != nil {
-			panic(fmt.Errorf("qwen4moe: read PLE scale row %d: %w", id, err))
-		}
-		copy(sDst, sBytes)
-
-		prevID = id
-		prevOut = outIdx
 	}
 
-	wShape := append(append([]int(nil), shape...), weightCols)
-	sShape := append(append([]int(nil), shape...), scaleCols)
-	wArr, err := mlx.FromSlice(weights, wShape, mlx.Uint32)
-	if err != nil {
-		panic(fmt.Errorf("qwen4moe: upload PLE weights: %w", err))
-	}
-	sArr, err := mlx.FromSlice(scales, sShape, mlx.Uint8)
-	if err != nil {
-		panic(fmt.Errorf("qwen4moe: upload PLE scales: %w", err))
+	// 2. Fetch cache misses from MADV_RANDOM mmap, deduplicated and parallelized
+	//    across up to 8 workers so NVMe SSD IOPS overlap concurrently.
+	if len(misses) > 0 {
+		sort.Slice(misses, func(i, j int) bool {
+			return misses[i].id < misses[j].id
+		})
+		// Split unique IDs from duplicates so workers only read each unique row once.
+		unique := misses[:0]
+		var dupes []struct {
+			dstOut int
+			srcOut int
+		}
+		prevID := int32(-1)
+		prevOut := -1
+		for _, m := range misses {
+			if m.id == prevID {
+				dupes = append(dupes, struct{ dstOut, srcOut int }{dstOut: m.outIdx, srcOut: prevOut})
+				continue
+			}
+			unique = append(unique, m)
+			prevID = m.id
+			prevOut = m.outIdx
+		}
+
+		readOne := func(m missEntry) {
+			shard := t.shards[int(m.id)/t.rows]
+			row := int64(int(m.id) % t.rows)
+			wRowBytes := int64(weightCols * 4)
+			wBytes, err := shard.weightMap.slice(shard.weightStart+row*wRowBytes, shard.weightStart+(row+1)*wRowBytes)
+			if err != nil {
+				panic(fmt.Errorf("qwen4moe: read PLE weight row %d: %w", m.id, err))
+			}
+			copyBytesToUint32(weights[m.outIdx*weightCols:(m.outIdx+1)*weightCols], wBytes)
+			sRowBytes := int64(scaleCols)
+			sBytes, err := shard.scaleMap.slice(shard.scaleStart+row*sRowBytes, shard.scaleStart+(row+1)*sRowBytes)
+			if err != nil {
+				panic(fmt.Errorf("qwen4moe: read PLE scale row %d: %w", m.id, err))
+			}
+			copy(scales[m.outIdx*scaleCols:(m.outIdx+1)*scaleCols], sBytes)
+		}
+
+		if len(unique) <= 4 {
+			for _, m := range unique {
+				readOne(m)
+			}
+		} else {
+			workers := 8
+			if len(unique) < workers {
+				workers = len(unique)
+			}
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				start := (w * len(unique)) / workers
+				end := ((w + 1) * len(unique)) / workers
+				go func(slice []missEntry) {
+					defer wg.Done()
+					for _, m := range slice {
+						readOne(m)
+					}
+				}(unique[start:end])
+			}
+			wg.Wait()
+		}
+
+		// Populate hot-row cache and copy duplicate occurrences.
+		for _, m := range unique {
+			slot := pleCacheSlot(m.id)
+			t.cacheIDs[slot] = m.id
+			copy(t.cacheWeights[slot*weightCols:(slot+1)*weightCols], weights[m.outIdx*weightCols:(m.outIdx+1)*weightCols])
+			copy(t.cacheScales[slot*scaleCols:(slot+1)*scaleCols], scales[m.outIdx*scaleCols:(m.outIdx+1)*scaleCols])
+		}
+		for _, d := range dupes {
+			copy(weights[d.dstOut*weightCols:(d.dstOut+1)*weightCols], weights[d.srcOut*weightCols:(d.srcOut+1)*weightCols])
+			copy(scales[d.dstOut*scaleCols:(d.dstOut+1)*scaleCols], scales[d.srcOut*scaleCols:(d.srcOut+1)*scaleCols])
+		}
 	}
 
-	out := mlx.Dequantize(wArr, sArr, nil, mlx.OptInt(16), mlx.OptInt(4), mlx.QuantizationModeNvfp4, nil, mlx.OptDtype(mlx.Bfloat16))
+	var gsVals []float32
 	if t.hasGlobalScale {
-		gsVals := make([]float32, len(ids))
+		gsVals = make([]float32, len(ids))
 		for i, id := range ids {
 			v := t.shards[int(id)/t.rows].globalScale
 			if v == 0 {
@@ -493,8 +581,33 @@ func (t *hostPLETable) lookupIDs(ids []int32, shape []int) *mlx.Array {
 			}
 			gsVals[i] = v
 		}
-		gsShape := append(append([]int(nil), shape...), 1)
-		gsArr, err := mlx.FromSlice(gsVals, gsShape, mlx.Float32)
+	}
+	return gatheredPLERows{
+		weights: weights,
+		scales:  scales,
+		gsVals:  gsVals,
+		shape:   shape,
+	}
+}
+
+func (t *hostPLETable) uploadGathered(g gatheredPLERows) *mlx.Array {
+	weightCols := t.shards[0].weightCols
+	scaleCols := t.shards[0].scaleCols
+	wShape := append(append([]int(nil), g.shape...), weightCols)
+	sShape := append(append([]int(nil), g.shape...), scaleCols)
+	wArr, err := mlx.FromSlice(g.weights, wShape, mlx.Uint32)
+	if err != nil {
+		panic(fmt.Errorf("qwen4moe: upload PLE weights: %w", err))
+	}
+	sArr, err := mlx.FromSlice(g.scales, sShape, mlx.Uint8)
+	if err != nil {
+		panic(fmt.Errorf("qwen4moe: upload PLE scales: %w", err))
+	}
+
+	out := mlx.Dequantize(wArr, sArr, nil, mlx.OptInt(16), mlx.OptInt(4), mlx.QuantizationModeNvfp4, nil, mlx.OptDtype(mlx.Bfloat16))
+	if len(g.gsVals) > 0 {
+		gsShape := append(append([]int(nil), g.shape...), 1)
+		gsArr, err := mlx.FromSlice(g.gsVals, gsShape, mlx.Float32)
 		if err != nil {
 			panic(fmt.Errorf("qwen4moe: upload PLE global scale: %w", err))
 		}
