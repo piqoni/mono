@@ -175,10 +175,23 @@ func (a *fullAttention) Forward(ctx context.Context, x *mlx.Array, cache *layerC
 	k = mlx.TransposeAxes(k, 0, 2, 1, 3)
 	v = mlx.TransposeAxes(v, 0, 2, 1, 3)
 
-	q = applyQwenRoPE(q, rope.cos, rope.sin, int(cfg.RopeDim))
-	k = applyQwenRoPE(k, rope.cos, rope.sin, int(cfg.RopeDim))
+	q = fast.Rope(q, &fast.RopeOptions{
+		Dims:        cfg.RopeDim,
+		Traditional: false,
+		Base:        &cfg.RopeParameters.RopeTheta,
+		Scale:       1.0,
+		Offset:      int32(offset),
+	})
+	k = fast.Rope(k, &fast.RopeOptions{
+		Dims:        cfg.RopeDim,
+		Traditional: false,
+		Base:        &cfg.RopeParameters.RopeTheta,
+		Scale:       1.0,
+		Offset:      int32(offset),
+	})
 
-	indexQ, rawIndexK := a.indexer.Forward(x, rope.cos, rope.sin, cfg)
+	needIndexQ := cache == nil || cache.kvOffset+L > int(cfg.IndexerBudget)
+	indexQ, rawIndexK := a.indexer.Forward(x, offset, needIndexQ, cfg)
 
 	kHist, vHist := k, v
 	var compressedIndexK *mlx.Array
@@ -221,7 +234,7 @@ func (a *fullAttention) Forward(ctx context.Context, x *mlx.Array, cache *layerC
 	return a.oProj.Forward(out)
 }
 
-func (a *attentionIndexer) Forward(x, cos, sin *mlx.Array, cfg *Config) (*mlx.Array, *mlx.Array) {
+func (a *attentionIndexer) Forward(x *mlx.Array, offset int, needQ bool, cfg *Config) (*mlx.Array, *mlx.Array) {
 	s := x.Shape()
 	B, L := s[0], s[1]
 	idxHeads := int(cfg.IndexerNumHeads)
@@ -232,15 +245,23 @@ func (a *attentionIndexer) Forward(x, cos, sin *mlx.Array, cfg *Config) (*mlx.Ar
 	split := idxHeads * idxDim
 	total := (idxHeads + idxKV) * idxDim
 
-	q := mlx.Slice(proj, []int{0, 0, 0}, []int{B, L, split}, []int{1, 1, 1})
-	k := mlx.Slice(proj, []int{0, 0, split}, []int{B, L, total}, []int{1, 1, 1})
-
-	q = mlx.Reshape(q, B, L, idxHeads, idxDim)
-	q = a.qNorm.Forward(q)
-	q = applyQwenRoPE(mlx.TransposeAxes(q, 0, 2, 1, 3), cos, sin, int(cfg.RopeDim))
+	var q *mlx.Array
+	if needQ {
+		q = mlx.Slice(proj, []int{0, 0, 0}, []int{B, L, split}, []int{1, 1, 1})
+		q = mlx.Reshape(q, B, L, idxHeads, idxDim)
+		q = a.qNorm.Forward(q)
+		q = fast.Rope(mlx.TransposeAxes(q, 0, 2, 1, 3), &fast.RopeOptions{
+			Dims:        cfg.RopeDim,
+			Traditional: false,
+			Base:        &cfg.RopeParameters.RopeTheta,
+			Scale:       1.0,
+			Offset:      int32(offset),
+		})
+	}
 
 	// Keep raw K un-normalized and un-rotated in cache; compression averages in FP32
 	// before applying k_layernorm and rotating at each block's first position.
+	k := mlx.Slice(proj, []int{0, 0, split}, []int{B, L, total}, []int{1, 1, 1})
 	k = mlx.TransposeAxes(mlx.Reshape(k, B, L, idxKV, idxDim), 0, 2, 1, 3)
 	return q, k
 }
@@ -250,24 +271,12 @@ func (a *attentionIndexer) Forward(x, cos, sin *mlx.Array, cfg *Config) (*mlx.Ar
 type ropeTables struct {
 	rc        *ropeConstants
 	positions *mlx.Array // [B, 1, L, 3] int32
-	cos, sin  *mlx.Array // [B, 1, L, ropeDim] activation dtype
 }
 
-func newRopeTables(rc *ropeConstants, cfg *Config, B, L, offset int, dtype mlx.Dtype) ropeTables {
-	// Text-only fast path: all 3 MRoPE channels equal offset+i, so we compute
-	// angles directly from a 1D range [offset..offset+L) without TakeAxis!
-	var pos1D *mlx.Array
-	if L == 1 {
-		pos1D = mlx.Reshape(mustScalarFloat32(float32(offset)), 1, 1, 1, 1)
-	} else {
-		pos1D = mlx.Reshape(mlx.Arange(float64(offset), float64(offset+L), 1, mlx.Float32), 1, 1, L, 1)
-	}
-	angles := mlx.Multiply(pos1D, rc.invFreq)
-	emb := mlx.Tile(angles, []int{1, 1, 1, 2})
-	cos := mlx.Astype(mlx.Cos(emb), dtype)
-	sin := mlx.Astype(mlx.Sin(emb), dtype)
-
-	// Build [B, 1, L, 3] int32 positions for QSA indexer cache.
+func newRopeTables(rc *ropeConstants, _ *Config, B, L, offset int, _ mlx.Dtype) ropeTables {
+	// Text-only inference uses fused fast.Rope directly for Q/K/indexQ (all 3 MRoPE
+	// channels equal offset+i), so we only build the tiny [B, 1, L, 3] positions
+	// array needed by the QSA sparse indexer cache.
 	var positions *mlx.Array
 	if B == 1 && L == 1 {
 		p := int32(offset)
@@ -285,7 +294,7 @@ func newRopeTables(rc *ropeConstants, cfg *Config, B, L, offset int, dtype mlx.D
 		}
 		positions = mustFromSliceInt32(pos, B, 1, L, 3)
 	}
-	return ropeTables{rc: rc, positions: positions, cos: cos, sin: sin}
+	return ropeTables{rc: rc, positions: positions}
 }
 
 func qsaRopeCosSin(rc *ropeConstants, cfg *Config, positions *mlx.Array, dtype mlx.Dtype) (cos, sin *mlx.Array) {

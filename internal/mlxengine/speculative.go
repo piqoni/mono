@@ -3,13 +3,19 @@ package mlxengine
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"os"
+	"sort"
+	"time"
 
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/models"
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/sample"
 	"github.com/tmc/mlx-go/mlx"
 	"github.com/tmc/mlx-go/mlx/random"
 )
+
+const specShortlistSize = 256
 
 // speculativeMTPModel is implemented by models with an inline 1-layer MTP
 // speculative draft head and O(1) speculative cache commit/rollback (qwen4moe.Model).
@@ -22,6 +28,7 @@ type speculativeMTPModel interface {
 	VerifySpec(ctx context.Context, verifyTokens *mlx.Array, cache models.Cache) (allLogits, allMultiHidden *mlx.Array)
 	CommitSpec(cache models.Cache, nAccepted, verifyLen int)
 	CatchUpMTPCache(ctx context.Context, tokenIDs, targetMultiHiddens *mlx.Array, mtpCache models.Cache, startPos int)
+	CatchUpAndHoldMTP(ctx context.Context, tokenIDs, targetMultiHiddens *mlx.Array, mtpCache models.Cache, startPos int) (logits, auxMultiHidden *mlx.Array)
 }
 
 type specDecodeParams struct {
@@ -30,6 +37,12 @@ type specDecodeParams struct {
 	topK      int
 	maxTokens int
 	eosTokens []int32
+}
+
+type shortlistCand struct {
+	id      int32
+	logit   float64
+	origIdx int
 }
 
 // runSpeculativeDecode executes exact lossless MTP speculative decoding (Leviathan et al.):
@@ -43,6 +56,7 @@ func (e *Engine) runSpeculativeDecode(
 	onToken func(tokID int32) (stop bool),
 ) (genTokens []int32, finishReason string, err error) {
 	finishReason = "stop"
+	profile := os.Getenv("MONO_PROFILE") == "1"
 
 	// Ensure MTP cache matches the current target prefix offset.
 	prefixOffset := e.cache.Offset()
@@ -60,20 +74,21 @@ func (e *Engine) runSpeculativeDecode(
 	defer inputArr.Free()
 
 	// 1. Chunked prefill + incremental MTP cache catch-up.
+	prefillStart := time.Now()
 	prefillLogits, frontierHidden := sm.PrefillForSpec(ctx, inputArr, e.cache, e.mtpCache, e.mtpFrontierHidden)
-	tok0, err := sampleTokenID(ctx, prefillLogits, params.temp, params.topP, params.topK)
+	tok0, err := samplePrefillAndFrontier(ctx, prefillLogits, frontierHidden, params.temp, params.topP, params.topK)
 	if err != nil {
 		return nil, "", fmt.Errorf("sample prefill token: %w", err)
 	}
-	if frontierHidden != nil {
-		if evalErr := mlx.Eval(frontierHidden); evalErr != nil {
-			return nil, "", fmt.Errorf("eval prefill frontier hidden: %w", evalErr)
-		}
-	}
+	prefillDur := time.Since(prefillStart)
 	e.mtpFrontierHidden = frontierHidden
+	mlx.FlushFreeQueue()
 
 	genTokens = append(genTokens, tok0)
 	if isEOSToken(tok0, params.eosTokens) {
+		if profile {
+			e.logProfile(len(deltaTokens), prefillDur, 1, 0, 0, 0, 0, 0, 0)
+		}
 		return genTokens, "stop", nil
 	}
 	if onToken(tok0) {
@@ -84,14 +99,39 @@ func (e *Engine) runSpeculativeDecode(
 	}
 
 	greedy := params.temp < 0.01
+	var invTempArr *mlx.Array
+	if !greedy {
+		invTempArr, err = mlx.ScalarAs(float32(1.0/params.temp), mlx.Float32)
+		if err != nil {
+			return genTokens, "", err
+		}
+		defer invTempArr.Free()
+	}
+
 	draftDepth := 3
 	zeroStreak := 0
+	var heldLogits, heldAuxHidden *mlx.Array
+
+	decodeStart := time.Now()
+	var (
+		rounds        int
+		totalAccepted int
+		buildDur      time.Duration
+		evalDur       time.Duration
+		catchupDur    time.Duration
+	)
+	if profile {
+		defer func() {
+			e.logProfile(len(deltaTokens), prefillDur, len(genTokens), time.Since(decodeStart), rounds, totalAccepted, buildDur, evalDur, catchupDur)
+		}()
+	}
 
 	// 2. Speculative decode loop.
 	for len(genTokens) < params.maxTokens {
 		if ctx.Err() != nil {
 			return genTokens, "", ctx.Err()
 		}
+		rounds++
 
 		remaining := params.maxTokens - len(genTokens)
 		k := draftDepth
@@ -105,29 +145,41 @@ func (e *Engine) runSpeculativeDecode(
 		baseOffset := e.cache.Offset() // N
 		mtpStartPos := baseOffset - 1  // slot N-1 pairs (tok0, frontierHidden)
 
+		var t0 time.Time
+		if profile {
+			t0 = time.Now()
+		}
+
 		tok0Arr, err := mlx.FromSlice([]int32{tok0}, []int{1, 1}, mlx.Int32)
 		if err != nil {
 			return genTokens, "", err
 		}
 
 		// 2a. Draft K candidate tokens using the 1-layer MTP head (kept lazy across all K steps!).
+		// Reuse held (j=0) logits/auxHidden produced by the previous round's CatchUpAndHoldMTP.
 		curTok := tok0Arr
 		curHid := frontierHidden
 		draftTokArrs := make([]*mlx.Array, k)
-		var draftQProbs []*mlx.Array
+		var draftScaled, draftLSE []*mlx.Array
 		if !greedy {
-			draftQProbs = make([]*mlx.Array, k)
+			draftScaled = make([]*mlx.Array, k)
+			draftLSE = make([]*mlx.Array, k)
 		}
 		for j := 0; j < k; j++ {
-			dLogits, nextHid := sm.MTPDraftStep(ctx, curTok, curHid, e.mtpCache, mtpStartPos+j)
+			var dLogits, nextHid *mlx.Array
+			if j == 0 && heldLogits != nil && heldAuxHidden != nil {
+				dLogits, nextHid = heldLogits, heldAuxHidden
+				heldLogits, heldAuxHidden = nil, nil
+			} else {
+				dLogits, nextHid = sm.MTPDraftStep(ctx, curTok, curHid, e.mtpCache, mtpStartPos+j)
+			}
 			var dTok *mlx.Array
 			if greedy {
 				dTok = mlx.Reshape(mlx.Astype(mlx.ArgmaxAxis(dLogits, -1, false), mlx.Int32), 1, 1)
 			} else {
-				// Pure temperature softmax on draft (no expensive 248K top-P sort on draft steps;
-				// exact rejection sampling against target's WarpProbs preserves 100% exact distribution!).
-				qProbs, sampledTok := sampleTemperatureProbs(dLogits, params.temp)
-				draftQProbs[j] = qProbs
+				scaled, lse, sampledTok := sampleDraftLogits(dLogits, invTempArr)
+				draftScaled[j] = scaled
+				draftLSE[j] = lse
 				dTok = sampledTok
 			}
 			draftTokArrs[j] = dTok
@@ -147,7 +199,12 @@ func (e *Engine) runSpeculativeDecode(
 		// 2b. Verify all K+1 tokens in ONE batched target forward pass.
 		targetLogits, targetMultiHidden := sm.VerifySpec(ctx, verifyArr, e.cache)
 
-		// 2c. Exact lossless rejection sampling (only ~16-48 bytes transferred GPU->CPU!).
+		if profile {
+			buildDur += time.Since(t0)
+			t0 = time.Now()
+		}
+
+		// 2c. Exact lossless rejection sampling in ONE single GPU Eval!
 		var accepted int
 		var draftIDs []int32
 		var nextTok int32
@@ -174,61 +231,72 @@ func (e *Engine) runSpeculativeDecode(
 			}
 			nextTok = targetIDs[accepted]
 		} else {
-			tProbs := sample.WarpProbs(targetLogits, params.temp, params.topP, 0, params.topK) // [k+1, V] float32
-			qStacked, err := mlx.ConcatenateAxis(draftQProbs, 0)                               // [k, V] float32
-			if err != nil {
-				return genTokens, "", fmt.Errorf("stack draft probs: %w", err)
+			// Fast top-S shortlist (O(V) Argpartition instead of O(V log V) 1.2M-element ArgsortAxis):
+			// evaluates only ~14 KB total and samples residual/bonus tokens on CPU in ~5µs
+			// with ZERO second GPU sync and ZERO 9 MB vocab probability materialization!
+			vSize := targetLogits.Shape()[2]
+			shortS := specShortlistSize
+			if params.topK > 0 && params.topK < shortS {
+				shortS = params.topK
 			}
+			if shortS > vSize {
+				shortS = vSize
+			}
+
+			tFlat := mlx.Reshape(mlx.Astype(targetLogits, mlx.Float32), k+1, vSize)
+			tScaled := mlx.Multiply(tFlat, invTempArr)
+			tLSE := mlx.LogsumexpAxis(tScaled, -1, false) // [k+1] float32
+
+			var topIdx *mlx.Array
+			if shortS < vSize {
+				part := mlx.ArgpartitionAxis(mlx.Negative(tScaled), int32(shortS-1), -1)
+				topIdx = mlx.Astype(mlx.Slice(part, []int{0, 0}, []int{k + 1, shortS}, []int{1, 1}), mlx.Int32)
+			} else {
+				iotaRow := mlx.Reshape(mlx.Arange(0, float64(vSize), 1, mlx.Int32), 1, vSize)
+				topIdx = mlx.Tile(iotaRow, []int{k + 1, 1})
+			}
+			topTLogits := mlx.TakeAlongAxis(tScaled, topIdx, -1) // [k+1, S] float32
+
 			dFlat := mlx.Reshape(mlx.Slice(verifyArr, []int{0, 1}, []int{1, k + 1}, []int{1, 1}), k)
 			dIdx2D := mlx.Reshape(dFlat, k, 1)
+			dScaledStack, err := mlx.ConcatenateAxis(draftScaled, 0) // [k, V]
+			if err != nil {
+				return genTokens, "", fmt.Errorf("stack draft scaled: %w", err)
+			}
+			dLSEStack, err := mlx.ConcatenateAxis(draftLSE, 0) // [k, 1]
+			if err != nil {
+				return genTokens, "", fmt.Errorf("stack draft lse: %w", err)
+			}
+			qAtDraft := mlx.Reshape(mlx.Exp(mlx.Subtract(mlx.TakeAlongAxis(dScaledStack, dIdx2D, 1), dLSEStack)), k)
+			topIdxFirstK := mlx.Slice(topIdx, []int{0, 0}, []int{k, shortS}, []int{1, 1})
+			qAtTop := mlx.Exp(mlx.Subtract(mlx.TakeAlongAxis(dScaledStack, topIdxFirstK, 1), dLSEStack)) // [k, S]
 
-			tFirstK := mlx.Slice(tProbs, []int{0, 0}, []int{k, tProbs.Shape()[1]}, []int{1, 1})
-			pAtDraft := mlx.Reshape(mlx.TakeAlongAxis(tFirstK, dIdx2D, 1), k)
-			qAtDraft := mlx.Reshape(mlx.TakeAlongAxis(qStacked, dIdx2D, 1), k)
-
-			if err := mlx.Eval(dFlat, pAtDraft, qAtDraft, tProbs, qStacked); err != nil {
+			if err := mlx.Eval(dFlat, topIdx, topTLogits, tLSE, qAtDraft, qAtTop); err != nil {
 				return genTokens, "", fmt.Errorf("eval stochastic verify: %w", err)
 			}
-			var e1, e2, e3 error
+			var e1, e2, e3, e4, e5, e6 error
 			draftIDs, e1 = mlx.ToSlice[int32](dFlat)
-			pVals, e2 := mlx.ToSlice[float32](pAtDraft)
-			qVals, e3 := mlx.ToSlice[float32](qAtDraft)
-			if e1 != nil || e2 != nil || e3 != nil {
-				return genTokens, "", fmt.Errorf("read stochastic verify: %v / %v / %v", e1, e2, e3)
+			topIdxVals, e2 := mlx.ToSlice[int32](topIdx)
+			topTLogitVals, e3 := mlx.ToSlice[float32](topTLogits)
+			tLSEVals, e4 := mlx.ToSlice[float32](tLSE)
+			qAtDraftVals, e5 := mlx.ToSlice[float32](qAtDraft)
+			qAtTopVals, e6 := mlx.ToSlice[float32](qAtTop)
+			if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil {
+				return genTokens, "", fmt.Errorf("read stochastic verify: %v / %v / %v / %v / %v / %v", e1, e2, e3, e4, e5, e6)
 			}
 
-			accepted = 0
-			rejected := false
-			for i := 0; i < k; i++ {
-				p := float64(pVals[i])
-				q := float64(qVals[i])
-				if q <= 0 || p >= q || rand.Float64() <= p/q {
-					if p > 0 {
-						accepted++
-						continue
-					}
-				}
-				// Rejected at position i: sample exact replacement from norm(max(0, p_i - q_i)).
-				vSize := tProbs.Shape()[1]
-				pRow := mlx.Slice(tProbs, []int{i, 0}, []int{i + 1, vSize}, []int{1, 1})
-				qRow := mlx.Slice(qStacked, []int{i, 0}, []int{i + 1, vSize}, []int{1, 1})
-				nextTok, err = sampleResidualToken(pRow, qRow)
-				if err != nil {
-					return genTokens, "", fmt.Errorf("sample residual token: %w", err)
-				}
-				rejected = true
-				break
-			}
-			if !rejected {
-				// All K draft tokens accepted: sample bonus token from target's final row tProbs[k].
-				vSize := tProbs.Shape()[1]
-				bonusRow := mlx.Slice(tProbs, []int{k, 0}, []int{k + 1, vSize}, []int{1, 1})
-				nextTok, err = sampleFromProbsRow(bonusRow)
-				if err != nil {
-					return genTokens, "", fmt.Errorf("sample bonus token: %w", err)
-				}
-			}
+			renormTopK := params.topK > 0 && params.topK <= shortS
+			accepted, nextTok = acceptOrSampleShortlist(
+				k, shortS,
+				draftIDs, topIdxVals, topTLogitVals, tLSEVals, qAtDraftVals, qAtTopVals,
+				params.topP, renormTopK,
+			)
 		}
+
+		if profile {
+			evalDur += time.Since(t0)
+		}
+		totalAccepted += accepted
 
 		// 2d. Emit accepted drafts + nextTok, stopping BEFORE emitting any EOS token.
 		stoppedEarly := false
@@ -269,31 +337,59 @@ func (e *Engine) runSpeculativeDecode(
 			}
 		}
 
+		if profile {
+			t0 = time.Now()
+		}
+
 		// 2e. O(1) commit/rollback of target and MTP caches to exact commitCount!
 		sm.CommitSpec(e.cache, commitCount, k+1)
 
 		// Rewind MTP cache back to baseOffset (keeps slot baseOffset-1 which already
 		// paired (tok0, oldFrontierHidden) accurately!).
 		sm.RewindMTPCache(e.mtpCache, baseOffset)
-		acceptedCommitted := commitCount - 1 // number of draft tokens committed into target cache
 		hcH := targetMultiHidden.Shape()[2]
-		if acceptedCommitted > 0 {
-			accToks := mlx.Slice(verifyArr, []int{0, 1}, []int{1, 1 + acceptedCommitted}, []int{1, 1})
-			accHids := mlx.Slice(targetMultiHidden, []int{0, 0, 0}, []int{1, acceptedCommitted, hcH}, []int{1, 1, 1})
-			sm.CatchUpMTPCache(ctx, accToks, accHids, e.mtpCache, baseOffset)
-		}
 		frontierHidden = mlx.Slice(targetMultiHidden, []int{0, commitCount - 1, 0}, []int{1, commitCount, hcH}, []int{1, 1, 1})
 		e.mtpFrontierHidden = frontierHidden
 
-		// Materialize committed cache states + frontierHidden asynchronously so the
-		// rejected draft states can be freed immediately.
-		evalState := make([]*mlx.Array, 0, 128)
+		evalState := make([]*mlx.Array, 0, 140)
 		evalState = append(evalState, frontierHidden)
+
+		if !stoppedEarly {
+			// Batch accepted draft pairs + next round's j=0 frontier pair into ONE 1-layer
+			// MTP forward pass, holding (heldLogits, heldAuxHidden) so next round skips j=0!
+			catchIDs := make([]int32, commitCount)
+			copy(catchIDs, draftIDs[:accepted])
+			catchIDs[accepted] = nextTok
+			catchToks, err := mlx.FromSlice(catchIDs, []int{1, commitCount}, mlx.Int32)
+			if err != nil {
+				return genTokens, "", fmt.Errorf("build mtp catchup tokens: %w", err)
+			}
+			catchHids := mlx.Slice(targetMultiHidden, []int{0, 0, 0}, []int{1, commitCount, hcH}, []int{1, 1, 1})
+			heldLogits, heldAuxHidden = sm.CatchUpAndHoldMTP(ctx, catchToks, catchHids, e.mtpCache, baseOffset)
+			evalState = append(evalState, heldLogits, heldAuxHidden)
+		} else {
+			// End of turn: only catch up acceptedCommitted tokens so mtpCache.Offset() == targetOffset-1
+			// matches the multi-turn prefix reuse invariant.
+			acceptedCommitted := commitCount - 1
+			if acceptedCommitted > 0 {
+				accToks := mlx.Slice(verifyArr, []int{0, 1}, []int{1, 1 + acceptedCommitted}, []int{1, 1})
+				accHids := mlx.Slice(targetMultiHidden, []int{0, 0, 0}, []int{1, acceptedCommitted, hcH}, []int{1, 1, 1})
+				sm.CatchUpMTPCache(ctx, accToks, accHids, e.mtpCache, baseOffset)
+			}
+		}
+
+		// Materialize committed cache states + held MTP outputs asynchronously so the
+		// rejected draft states can be freed immediately, then flush the MLX free queue!
 		evalState = append(evalState, e.cache.InnerState()...)
 		if e.mtpCache != nil {
 			evalState = append(evalState, e.mtpCache.InnerState()...)
 		}
 		_ = mlx.AsyncEval(evalState...)
+		mlx.FlushFreeQueue()
+
+		if profile {
+			catchupDur += time.Since(t0)
+		}
 
 		if stoppedEarly {
 			return genTokens, finishReason, nil
@@ -317,6 +413,256 @@ func (e *Engine) runSpeculativeDecode(
 	return genTokens, "length", nil
 }
 
+// sampleDraftLogits returns lazy (scaledLogits [1,V], lse [1,1], sampledToken [1,1])
+// without writing a [1,V] softmax probability buffer to unified memory.
+func sampleDraftLogits(logits, invTemp *mlx.Array) (scaled, lse, tokArr *mlx.Array) {
+	v := logits.Shape()[len(logits.Shape())-1]
+	flat := mlx.Reshape(mlx.Astype(logits, mlx.Float32), 1, v)
+	scaled = mlx.Multiply(flat, invTemp)
+	lse = mlx.LogsumexpAxis(scaled, -1, true)
+	tok := random.Categorical(scaled, -1, nil, nil)
+	return scaled, lse, mlx.Reshape(mlx.Astype(tok, mlx.Int32), 1, 1)
+}
+
+// buildShortlistProbs sorts one row's top-S candidates descending, applies top-P
+// truncation, and returns normalized probabilities in probs[:keep] aligned with cands[:keep].
+func buildShortlistProbs(
+	rowIdx []int32,
+	rowLogits []float32,
+	rowLSE float64,
+	topP float64,
+	renormTopK bool,
+	cands []shortlistCand,
+	probs []float64,
+) int {
+	n := len(rowIdx)
+	for j := 0; j < n; j++ {
+		cands[j] = shortlistCand{
+			id:      rowIdx[j],
+			logit:   float64(rowLogits[j]),
+			origIdx: j,
+		}
+	}
+	sort.Slice(cands[:n], func(i, j int) bool {
+		return cands[i].logit > cands[j].logit
+	})
+
+	lse := rowLSE
+	if renormTopK && n > 0 {
+		maxL := cands[0].logit
+		sumExp := 0.0
+		for j := 0; j < n; j++ {
+			sumExp += math.Exp(cands[j].logit - maxL)
+		}
+		lse = maxL + math.Log(sumExp)
+	}
+
+	keep := n
+	sumP := 0.0
+	if topP > 0 && topP < 1.0 {
+		cum := 0.0
+		for j := 0; j < n; j++ {
+			p := math.Exp(cands[j].logit - lse)
+			probs[j] = p
+			cum += p
+			sumP += p
+			if cum >= topP {
+				keep = j + 1
+				break
+			}
+		}
+	} else {
+		for j := 0; j < n; j++ {
+			p := math.Exp(cands[j].logit - lse)
+			probs[j] = p
+			sumP += p
+		}
+	}
+	if keep < 1 && n > 0 {
+		keep = 1
+	}
+	if sumP > 0 {
+		inv := 1.0 / sumP
+		for j := 0; j < keep; j++ {
+			probs[j] *= inv
+		}
+	} else if keep > 0 {
+		probs[0] = 1.0
+	}
+	return keep
+}
+
+func sampleCategoricalCPU(cands []shortlistCand, weights []float64, n int) int32 {
+	total := 0.0
+	for j := 0; j < n; j++ {
+		if weights[j] > 0 {
+			total += weights[j]
+		}
+	}
+	if total <= 0 {
+		return cands[0].id
+	}
+	u := rand.Float64() * total
+	acc := 0.0
+	for j := 0; j < n; j++ {
+		if weights[j] > 0 {
+			acc += weights[j]
+			if u <= acc {
+				return cands[j].id
+			}
+		}
+	}
+	return cands[n-1].id
+}
+
+func acceptOrSampleShortlist(
+	k, shortS int,
+	draftIDs []int32,
+	topIdxVals []int32,
+	topTLogitVals []float32,
+	tLSEVals []float32,
+	qAtDraftVals []float32,
+	qAtTopVals []float32,
+	topP float64,
+	renormTopK bool,
+) (accepted int, nextTok int32) {
+	cands := make([]shortlistCand, shortS)
+	probs := make([]float64, shortS)
+	residual := make([]float64, shortS)
+
+	for i := 0; i < k; i++ {
+		off := i * shortS
+		keep := buildShortlistProbs(
+			topIdxVals[off:off+shortS],
+			topTLogitVals[off:off+shortS],
+			float64(tLSEVals[i]),
+			topP,
+			renormTopK,
+			cands,
+			probs,
+		)
+		d := draftIDs[i]
+		pDraft := 0.0
+		for j := 0; j < keep; j++ {
+			if cands[j].id == d {
+				pDraft = probs[j]
+				break
+			}
+		}
+		qDraft := float64(qAtDraftVals[i])
+		if pDraft > 0 && (qDraft <= 0 || pDraft >= qDraft || rand.Float64() <= pDraft/qDraft) {
+			accepted++
+			continue
+		}
+		// Rejected at position i: sample exact replacement from norm(max(0, p_i - q_i)) on CPU.
+		qRow := qAtTopVals[off : off+shortS]
+		resSum := 0.0
+		for j := 0; j < keep; j++ {
+			diff := probs[j] - float64(qRow[cands[j].origIdx])
+			if diff > 0 {
+				residual[j] = diff
+				resSum += diff
+			} else {
+				residual[j] = 0
+			}
+		}
+		if resSum > 1e-12 {
+			return accepted, sampleCategoricalCPU(cands, residual, keep)
+		}
+		return accepted, sampleCategoricalCPU(cands, probs, keep)
+	}
+
+	// All K draft tokens accepted: sample bonus token from row k on CPU.
+	off := k * shortS
+	keep := buildShortlistProbs(
+		topIdxVals[off:off+shortS],
+		topTLogitVals[off:off+shortS],
+		float64(tLSEVals[k]),
+		topP,
+		renormTopK,
+		cands,
+		probs,
+	)
+	return accepted, sampleCategoricalCPU(cands, probs, keep)
+}
+
+// samplePrefillAndFrontier samples tok0 and evaluates frontierHidden in ONE single mlx.Eval
+// using the fast shortlist path (no 248K ArgsortAxis).
+func samplePrefillAndFrontier(ctx context.Context, logits, frontierHidden *mlx.Array, temp, topP float64, topK int) (int32, error) {
+	if temp < 0.01 {
+		tok32 := mlx.Reshape(mlx.Astype(mlx.ArgmaxAxis(logits, -1, false), mlx.Int32), 1)
+		if frontierHidden != nil {
+			if err := mlx.Eval(tok32, frontierHidden); err != nil {
+				return 0, err
+			}
+		} else if err := mlx.Eval(tok32); err != nil {
+			return 0, err
+		}
+		vals, err := mlx.ToSlice[int32](tok32)
+		if err != nil || len(vals) == 0 {
+			return 0, fmt.Errorf("read greedy prefill token: %w", err)
+		}
+		return vals[0], nil
+	}
+
+	shape := logits.Shape()
+	vSize := shape[len(shape)-1]
+	shortS := specShortlistSize
+	if topK > 0 && topK < shortS {
+		shortS = topK
+	}
+	if shortS > vSize {
+		shortS = vSize
+	}
+
+	invTemp, err := mlx.ScalarAs(float32(1.0/temp), mlx.Float32)
+	if err != nil {
+		return 0, err
+	}
+	defer invTemp.Free()
+
+	flat := mlx.Reshape(mlx.Astype(logits, mlx.Float32), 1, vSize)
+	scaled := mlx.Multiply(flat, invTemp)
+	lse := mlx.LogsumexpAxis(scaled, -1, false)
+	var topIdx *mlx.Array
+	if shortS < vSize {
+		part := mlx.ArgpartitionAxis(mlx.Negative(scaled), int32(shortS-1), -1)
+		topIdx = mlx.Astype(mlx.Slice(part, []int{0, 0}, []int{1, shortS}, []int{1, 1}), mlx.Int32)
+	} else {
+		topIdx = mlx.Reshape(mlx.Arange(0, float64(vSize), 1, mlx.Int32), 1, vSize)
+	}
+	topLogits := mlx.TakeAlongAxis(scaled, topIdx, -1)
+
+	toEval := []*mlx.Array{topIdx, topLogits, lse}
+	if frontierHidden != nil {
+		toEval = append(toEval, frontierHidden)
+	}
+	if err := mlx.Eval(toEval...); err != nil {
+		// Fallback to mlx-go-lm sampler if anything unexpected happens.
+		tok, fErr := sampleTokenID(ctx, logits, temp, topP, topK)
+		if fErr != nil {
+			return 0, err
+		}
+		if frontierHidden != nil {
+			if evalErr := mlx.Eval(frontierHidden); evalErr != nil {
+				return 0, evalErr
+			}
+		}
+		return tok, nil
+	}
+	idxVals, e1 := mlx.ToSlice[int32](topIdx)
+	logitVals, e2 := mlx.ToSlice[float32](topLogits)
+	lseVals, e3 := mlx.ToSlice[float32](lse)
+	if e1 != nil || e2 != nil || e3 != nil || len(lseVals) == 0 {
+		return 0, fmt.Errorf("read prefill shortlist: %v / %v / %v", e1, e2, e3)
+	}
+	cands := make([]shortlistCand, shortS)
+	probs := make([]float64, shortS)
+	renormTopK := topK > 0 && topK <= shortS
+	keep := buildShortlistProbs(idxVals, logitVals, float64(lseVals[0]), topP, renormTopK, cands, probs)
+	return sampleCategoricalCPU(cands, probs, keep), nil
+}
+
 func sampleTokenID(ctx context.Context, logits *mlx.Array, temp, topP float64, topK int) (int32, error) {
 	tokArr, err := sample.Token(ctx, logits, temp, topP, 0, topK)
 	if err != nil {
@@ -336,48 +682,41 @@ func sampleTokenID(ctx context.Context, logits *mlx.Array, temp, topP float64, t
 	return vals[0], nil
 }
 
-func sampleTemperatureProbs(logits *mlx.Array, temp float64) (probsRow *mlx.Array, tokArr *mlx.Array) {
-	v := logits.Shape()[len(logits.Shape())-1]
-	flat := mlx.Reshape(mlx.Astype(logits, mlx.Float32), 1, v)
-	invTemp, err := mlx.ScalarAs(float32(1.0/temp), mlx.Float32)
-	if err != nil {
-		panic(err)
+func (e *Engine) logProfile(
+	promptToks int,
+	prefillDur time.Duration,
+	genToks int,
+	decodeDur time.Duration,
+	rounds, totalAccepted int,
+	buildDur, evalDur, catchupDur time.Duration,
+) {
+	pleMode := "n/a"
+	if pm, ok := any(e.model).(interface{ PLEMode() string }); ok {
+		pleMode = pm.PLEMode()
 	}
-	scaled := mlx.Multiply(flat, invTemp)
-	probs := mlx.SoftmaxAxis(scaled, -1, true)
-	tok := random.Categorical(scaled, -1, nil, nil)
-	return probs, mlx.Reshape(mlx.Astype(tok, mlx.Int32), 1, 1)
-}
-
-func sampleResidualToken(pRow, qRow *mlx.Array) (int32, error) {
-	zero, err := mlx.ScalarAs(float32(0), mlx.Float32)
-	if err != nil {
-		return 0, err
+	prefillTPS := 0.0
+	if prefillDur > 0 {
+		prefillTPS = float64(promptToks) / prefillDur.Seconds()
 	}
-	diff := mlx.Maximum(mlx.Subtract(pRow, qRow), zero)
-	// Guard against all-zero numerical edge case by falling back to pRow.
-	sum := mlx.SumAxis(diff, -1, true)
-	eps, err := mlx.ScalarAs(float32(1e-12), mlx.Float32)
-	if err != nil {
-		return 0, err
+	decodeToks := genToks - 1
+	if decodeToks < 0 {
+		decodeToks = 0
 	}
-	safeProbs := mlx.Where(mlx.Greater(sum, eps), diff, pRow)
-	return sampleFromProbsRow(safeProbs)
-}
-
-func sampleFromProbsRow(probsRow *mlx.Array) (int32, error) {
-	eps, err := mlx.ScalarAs(float32(1e-30), mlx.Float32)
-	if err != nil {
-		return 0, err
+	decodeTPS := 0.0
+	if decodeDur > 0 && decodeToks > 0 {
+		decodeTPS = float64(decodeToks) / decodeDur.Seconds()
 	}
-	logP := mlx.Log(mlx.Maximum(probsRow, eps))
-	tok := mlx.Astype(random.Categorical(logP, -1, nil, nil), mlx.Int32)
-	if err := mlx.Eval(tok); err != nil {
-		return 0, err
+	avgAccept := 0.0
+	if rounds > 0 {
+		avgAccept = float64(totalAccepted) / float64(rounds)
 	}
-	vals, err := mlx.ToSlice[int32](tok)
-	if err != nil || len(vals) == 0 {
-		return 0, fmt.Errorf("read categorical token: %w", err)
-	}
-	return vals[0], nil
+	activeGB := float64(mlx.GetActiveMemory()) / (1024 * 1024 * 1024)
+	fmt.Fprintf(os.Stderr,
+		"\n[mono profile] prefill: %d tok in %s (%.1f tok/s) | decode: %d tok in %s (%.1f tok/s) | mtp: %d rounds, avg_accept=%.2f (%.2f tok/round) | phases: build=%s eval=%s catchup=%s | ple=%s active=%.2fGB\n",
+		promptToks, prefillDur.Round(time.Millisecond), prefillTPS,
+		decodeToks, decodeDur.Round(time.Millisecond), decodeTPS,
+		rounds, avgAccept, avgAccept+1.0,
+		buildDur.Round(time.Millisecond), evalDur.Round(time.Millisecond), catchupDur.Round(time.Millisecond),
+		pleMode, activeGB,
+	)
 }

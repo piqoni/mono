@@ -208,6 +208,7 @@ func (m *Model) materializeDerivedWeights() error {
 		if l == nil {
 			return
 		}
+		add(l.weight)
 		add(l.weightT)
 		add(l.globalScale)
 	}

@@ -11,15 +11,27 @@ import (
 	"github.com/tmc/mlx-go/mlx/fast"
 )
 
+type streamNormCfgKey struct {
+	dt      mlx.Dtype
+	wdt     mlx.Dtype
+	b       int
+	l       int
+	streams int
+	width   int
+	epsBits uint32
+}
+
 var (
-	hcCompileOnce   sync.Once
-	hcSiLUComp      *mlxcompile.Compiled
-	hcMixComp       *mlxcompile.Compiled
-	hcInjectComp    *mlxcompile.Compiled
-	hcNormComp      *mlxcompile.Compiled
-	streamNormOnce  sync.Once
-	streamNormKern  *fast.Kernel
-	streamNormErr   error
+	hcCompileOnce    sync.Once
+	hcSiLUComp       *mlxcompile.Compiled
+	hcMixComp        *mlxcompile.Compiled
+	hcInjectComp     *mlxcompile.Compiled
+	hcNormComp       *mlxcompile.Compiled
+	streamNormOnce   sync.Once
+	streamNormKern   *fast.Kernel
+	streamNormErr    error
+	streamNormCfgMu  sync.RWMutex
+	streamNormCfgMap = make(map[streamNormCfgKey]*fast.KernelConfig)
 )
 
 func getStreamRMSNormMetalKernel() (*fast.Kernel, error) {
@@ -112,28 +124,30 @@ func streamRMSNormMetal(x, weight *mlx.Array, eps float32) *mlx.Array {
 	if err != nil || kern == nil {
 		return nil
 	}
-	outs, err := kern.ApplyWithOptions(
-		[]*mlx.Array{x, weight},
-		fast.ApplyOptions{
-			Grid:         [3]int{threads * rows, 1, 1},
-			ThreadGroup:  [3]int{threads, 1, 1},
-			OutputShapes: [][]int{shape},
-			OutputDtypes: []mlx.Dtype{dt},
-			TemplateArgs: []fast.TemplateArg{
-				fast.Dtype("T", dt),
-				fast.Dtype("WT", wdt),
-				fast.Int("W", width),
-				fast.Int("C", streams),
-				fast.Int("Threads", threads),
-				fast.Int("EpsBits", int(int32(math.Float32bits(eps)))),
-				fast.Int("RecipW", int(int32(math.Float32bits(1.0/float32(width))))),
-			},
-		},
-	)
-	if err != nil || len(outs) != 1 {
-		return nil
+	epsBits := math.Float32bits(eps)
+	key := streamNormCfgKey{dt: dt, wdt: wdt, b: shape[0], l: shape[1], streams: streams, width: width, epsBits: epsBits}
+	streamNormCfgMu.RLock()
+	kc := streamNormCfgMap[key]
+	streamNormCfgMu.RUnlock()
+	if kc == nil {
+		kc = kern.NewConfig(
+			[3]int{threads * rows, 1, 1},
+			[3]int{threads, 1, 1},
+			[][]int{shape},
+			[]mlx.Dtype{dt},
+			fast.Dtype("T", dt),
+			fast.Dtype("WT", wdt),
+			fast.Int("W", width),
+			fast.Int("C", streams),
+			fast.Int("Threads", threads),
+			fast.Int("EpsBits", int(int32(epsBits))),
+			fast.Int("RecipW", int(int32(math.Float32bits(1.0/float32(width))))),
+		)
+		streamNormCfgMu.Lock()
+		streamNormCfgMap[key] = kc
+		streamNormCfgMu.Unlock()
 	}
-	return outs[0]
+	return kern.ApplyConfig1(kc, []*mlx.Array{x, weight})
 }
 
 func initHCCompiled() {

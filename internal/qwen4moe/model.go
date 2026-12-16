@@ -95,6 +95,18 @@ func (m *Model) SupportsCompile() bool {
 	return false
 }
 
+// PLEMode reports whether PLE n-gram tables are resident on GPU ("gpu"),
+// memory-mapped on host ("host"), or absent ("none").
+func (m *Model) PLEMode() string {
+	if m == nil || len(m.cfg.PLELayerIDs) == 0 {
+		return "none"
+	}
+	if len(m.hostPLE) > 0 {
+		return "host"
+	}
+	return "gpu"
+}
+
 // Sanitize filters out unused vision tower and MTP speculative tensors for text-only inference.
 func (m *Model) Sanitize(weights map[string]*mlx.Array) map[string]*mlx.Array {
 	out := make(map[string]*mlx.Array, len(weights))

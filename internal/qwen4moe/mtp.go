@@ -123,7 +123,7 @@ func (m *Model) RewindMTPCache(mtpCache models.Cache, targetOffset int) {
 	}
 }
 
-func (m *Model) forwardMTP(ctx context.Context, tokenIDs, prevMultiHidden *mlx.Array, mtpCache *layerCache, pos int) (sampleHidden, multiHidden *mlx.Array) {
+func (m *Model) forwardMTP(ctx context.Context, tokenIDs, prevMultiHidden *mlx.Array, mtpCache *layerCache, pos int, reduceLastOnly bool) (sampleHidden, multiHidden *mlx.Array) {
 	s := tokenIDs.Shape()
 	B, L := s[0], s[1]
 	hc := int(m.cfg.HCCount)
@@ -157,8 +157,15 @@ func (m *Model) forwardMTP(ctx context.Context, tokenIDs, prevMultiHidden *mlx.A
 	if mtpCache != nil {
 		mtpCache.offset += L
 	}
-	sample := m.mtp.mixer.Reduce(ctx, multi, m.cfg)
-	return sample, multi
+	if !reduceLastOnly {
+		return nil, multi
+	}
+	lastMulti := multi
+	if L > 1 {
+		lastMulti = mlx.Slice(multi, []int{0, L - 1, 0}, []int{B, L, hc * H}, []int{1, 1, 1})
+	}
+	sample := m.mtp.mixer.Reduce(ctx, lastMulti, m.cfg)
+	return sample, lastMulti
 }
 
 // MTPDraftStep runs one 1-layer MTP draft step at position pos and returns
@@ -168,7 +175,7 @@ func (m *Model) MTPDraftStep(ctx context.Context, tokenID, prevMultiHidden *mlx.
 		ctx = context.Background()
 	}
 	lc, _ := mtpCache.(*layerCache)
-	sample, multi := m.forwardMTP(ctx, tokenID, prevMultiHidden, lc, pos)
+	sample, multi := m.forwardMTP(ctx, tokenID, prevMultiHidden, lc, pos, true)
 	return m.mtp.draftHead.Forward(sample), multi
 }
 
@@ -179,7 +186,20 @@ func (m *Model) CatchUpMTPCache(ctx context.Context, tokenIDs, targetMultiHidden
 		ctx = context.Background()
 	}
 	lc, _ := mtpCache.(*layerCache)
-	_, _ = m.forwardMTP(ctx, tokenIDs, targetMultiHiddens, lc, startPos)
+	_, _ = m.forwardMTP(ctx, tokenIDs, targetMultiHiddens, lc, startPos, false)
+}
+
+// CatchUpAndHoldMTP feeds (accepted draft tokens + next committed token) with their
+// corresponding target multi-stream hiddens into mtpCache in a single batched 1-layer
+// pass, returning (draftLogits [B, 1, V], auxMultiHidden [B, 1, hc*H]) for the final
+// row so the next round's j=0 draft step skips a redundant MTP forward.
+func (m *Model) CatchUpAndHoldMTP(ctx context.Context, tokenIDs, targetMultiHiddens *mlx.Array, mtpCache models.Cache, startPos int) (logits, auxMultiHidden *mlx.Array) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lc, _ := mtpCache.(*layerCache)
+	sample, lastMulti := m.forwardMTP(ctx, tokenIDs, targetMultiHiddens, lc, startPos, true)
+	return m.mtp.draftHead.Forward(sample), lastMulti
 }
 
 // PrefillForSpec runs chunked prefill on the target model while incrementally
@@ -251,7 +271,7 @@ func (m *Model) PrefillForSpec(ctx context.Context, inputs *mlx.Array, cache mod
 			}
 
 			if pairTokens != nil && pairHiddens != nil {
-				_, _ = m.forwardMTP(ctx, pairTokens, pairHiddens, mtpLC, pairPos)
+				_, _ = m.forwardMTP(ctx, pairTokens, pairHiddens, mtpLC, pairPos, false)
 			}
 			prevCarry = mlx.Slice(chunkMulti, []int{0, chunkLen - 1, 0}, []int{B, chunkLen, hcH}, []int{1, 1, 1})
 		}

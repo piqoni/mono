@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tmc/mlx-go-lm/mlxlm"
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/decode"
@@ -163,6 +166,11 @@ func (e *Engine) Close() error {
 func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api.StreamCallbacks) (*api.ChatResponse, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	// Pin the inference turn to a single OS thread so MLX's thread-local compile
+	// cache never misses or retraces across Go scheduler thread migrations.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if e.model == nil || e.tokenizer == nil {
 		return nil, errors.New("mlx engine is closed")
@@ -334,6 +342,10 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 			return nil, fmt.Errorf("mlx speculative decode: %w", specErr)
 		}
 	} else {
+		profile := os.Getenv("MONO_PROFILE") == "1"
+		turnStart := time.Now()
+		var firstTokAt time.Time
+
 		inputArr, err := mlx.FromSlice(deltaTokens, []int{1, len(deltaTokens)}, mlx.Int32)
 		if err != nil {
 			return nil, fmt.Errorf("create input tensor: %w", err)
@@ -356,6 +368,9 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 				e.cachedTokens = nil
 				return nil, fmt.Errorf("mlx decode: %w", genErr)
 			}
+			if firstTokAt.IsZero() {
+				firstTokAt = time.Now()
+			}
 			genTokens = append(genTokens, tokID)
 			if isEOSToken(tokID, eosTokens) {
 				finishReason = "stop"
@@ -367,6 +382,9 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 				finishReason = "length"
 				break
 			}
+		}
+		if profile && !firstTokAt.IsZero() {
+			e.logProfile(len(deltaTokens), firstTokAt.Sub(turnStart), len(genTokens), time.Since(firstTokAt), 0, 0, 0, 0, 0)
 		}
 	}
 

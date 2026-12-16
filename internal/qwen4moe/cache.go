@@ -51,8 +51,7 @@ type layerCache struct {
 	// and cleared immediately by CommitSpec).
 	specBaseOffset    int
 	specConvWindow    *mlx.Array // [B, convTail + V, convDim]
-	specSSMInterior   *mlx.Array // [V-1, B, Hv, Dv, Dk] float32
-	specSSMEnd        *mlx.Array // [B, Hv, Dv, Dk] float32
+	specSSMAll        *mlx.Array // [V, B, Hv, Dv, Dk] float32
 	specPLETokWindow  *mlx.Array // [B, pleTokenWidth + V] int64 (GPU path)
 	specPLETokWinCPU  []int64    // [B * (pleTokenWidth + V)] int64 (CPU path)
 	specPLEConvWindow *mlx.Array // [B, pleConvWidth + V, hc*H]
@@ -117,8 +116,7 @@ func (c *layerCache) Reset() {
 func (c *layerCache) clearSpecState() {
 	c.specBaseOffset = 0
 	c.specConvWindow = nil
-	c.specSSMInterior = nil
-	c.specSSMEnd = nil
+	c.specSSMAll = nil
 	c.specPLETokWindow = nil
 	c.specPLETokWinCPU = nil
 	c.specPLEConvWindow = nil
@@ -161,13 +159,13 @@ func (c *layerCache) CommitSpec(nAccepted, verifyLen, convTail, idxRatio int) {
 			B, D := ws[0], ws[2]
 			c.convState = mlx.Slice(c.specConvWindow, []int{0, nAccepted, 0}, []int{B, nAccepted + convTail, D}, []int{1, 1, 1})
 		}
-		if nAccepted >= verifyLen {
-			if c.specSSMEnd != nil {
-				c.ssmState = c.specSSMEnd
+		if c.specSSMAll != nil && nAccepted > 0 {
+			is := c.specSSMAll.Shape()
+			idx := nAccepted - 1
+			if idx >= is[0] {
+				idx = is[0] - 1
 			}
-		} else if c.specSSMInterior != nil && nAccepted > 0 {
-			is := c.specSSMInterior.Shape()
-			st := mlx.Slice(c.specSSMInterior, []int{nAccepted - 1, 0, 0, 0, 0}, []int{nAccepted, is[1], is[2], is[3], is[4]}, []int{1, 1, 1, 1, 1})
+			st := mlx.Slice(c.specSSMAll, []int{idx, 0, 0, 0, 0}, []int{idx + 1, is[1], is[2], is[3], is[4]}, []int{1, 1, 1, 1, 1})
 			c.ssmState = mlx.SqueezeAxis(st, 0)
 		}
 	}
