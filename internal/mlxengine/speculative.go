@@ -14,6 +14,8 @@ import (
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/sample"
 	"github.com/tmc/mlx-go/mlx"
 	"github.com/tmc/mlx-go/mlx/random"
+
+	"mono/internal/qwen4moe"
 )
 
 const specShortlistSize = 256
@@ -212,19 +214,25 @@ func (e *Engine) runSpeculativeDecode(
 
 		if profile {
 			vTotal := time.Since(tVerify)
-			var vAsync, vPLE time.Duration
+			var comp qwen4moe.VerifyComponentTimings
 			if vt, ok := any(e.model).(interface {
-				LastVerifyTimings() (time.Duration, time.Duration)
+				LastVerifyComponentTimings() qwen4moe.VerifyComponentTimings
 			}); ok {
-				vAsync, vPLE = vt.LastVerifyTimings()
+				comp = vt.LastVerifyComponentTimings()
 			}
-			vOps := vTotal - vAsync - vPLE
+			vOps := vTotal - comp.AsyncDur - comp.PLEWaitDur
 			if vOps < 0 {
 				vOps = 0
 			}
 			phases.verifyOps += vOps
-			phases.verifyAsync += vAsync
-			phases.pleWait += vPLE
+			phases.verifyAsync += comp.AsyncDur
+			phases.pleWait += comp.PLEWaitDur
+			phases.pleComp += comp.PLECompDur
+			phases.hc += comp.HCDur
+			phases.linear += comp.LinearDur
+			phases.attn += comp.AttnDur
+			phases.moe += comp.MoEDur
+			phases.lmhead += comp.LMHeadDur
 			t0 = time.Now()
 		}
 
@@ -715,6 +723,12 @@ type profilePhases struct {
 	verifyAsync time.Duration
 	eval        time.Duration
 	catchup     time.Duration
+	pleComp     time.Duration
+	hc          time.Duration
+	linear      time.Duration
+	attn        time.Duration
+	moe         time.Duration
+	lmhead      time.Duration
 }
 
 func (e *Engine) logProfile(
@@ -728,6 +742,12 @@ func (e *Engine) logProfile(
 	pleMode := "n/a"
 	if pm, ok := any(e.model).(interface{ PLEMode() string }); ok {
 		pleMode = pm.PLEMode()
+	}
+	diagStr := ""
+	if dm, ok := any(e.model).(interface{ DiagSummary() string }); ok {
+		if s := dm.DiagSummary(); s != "" {
+			diagStr = " | " + s
+		}
 	}
 	prefillTPS := 0.0
 	if prefillDur > 0 {
@@ -754,13 +774,16 @@ func (e *Engine) logProfile(
 		}
 	}
 	fmt.Fprintf(os.Stderr,
-		"\n[mono profile] prefill: %d tok in %s (%.1f tok/s) | decode: %d tok in %s (%.1f tok/s) | mtp: %d rounds, avg_accept=%.2f (%.2f tok/round) | phases: draft=%s ple=%s v_ops=%s v_async=%s eval=%s catchup=%s | ple=%s active=%.2fGB%s\n",
+		"\n[mono profile] prefill: %d tok in %s (%.1f tok/s) | decode: %d tok in %s (%.1f tok/s) | mtp: %d rounds, avg_accept=%.2f (%.2f tok/round) | phases: draft=%s ple=%s v_ops=%s v_async=%s eval=%s catchup=%s | v_ops_split: ple_lu=%s hc=%s lin=%s attn=%s moe=%s lmh=%s | ple=%s active=%.2fGB%s%s\n",
 		promptToks, prefillDur.Round(time.Millisecond), prefillTPS,
 		decodeToks, decodeDur.Round(time.Millisecond), decodeTPS,
 		rounds, avgAccept, avgAccept+1.0,
 		ph.draft.Round(time.Millisecond), ph.pleWait.Round(time.Millisecond),
 		ph.verifyOps.Round(time.Millisecond), ph.verifyAsync.Round(time.Millisecond),
 		ph.eval.Round(time.Millisecond), ph.catchup.Round(time.Millisecond),
-		pleMode, activeGB, devInfoStr,
+		ph.pleComp.Round(time.Millisecond), ph.hc.Round(time.Millisecond),
+		ph.linear.Round(time.Millisecond), ph.attn.Round(time.Millisecond),
+		ph.moe.Round(time.Millisecond), ph.lmhead.Round(time.Millisecond),
+		pleMode, activeGB, devInfoStr, diagStr,
 	)
 }

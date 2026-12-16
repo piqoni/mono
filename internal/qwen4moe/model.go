@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/models"
@@ -45,6 +46,18 @@ const (
 
 // Model implements models.LanguageModel, models.CacheBuilder, and models.MapWeightLoader
 // for the Qwen4-MoE family (including NVFP4 / MXFP4 / Affine / BF16 checkpoints).
+// VerifyComponentTimings holds per-subsystem durations from the last VerifySpec call.
+type VerifyComponentTimings struct {
+	AsyncDur   time.Duration
+	PLEWaitDur time.Duration
+	PLECompDur time.Duration
+	HCDur      time.Duration
+	LinearDur  time.Duration
+	AttnDur    time.Duration
+	MoEDur     time.Duration
+	LMHeadDur  time.Duration
+}
+
 type Model struct {
 	cfg                *Config
 	modelCfg           *models.ModelConfig
@@ -55,8 +68,8 @@ type Model struct {
 	lmHead             *linearLayer
 	mtp                *MTPHead
 	hostPLE            map[string]*hostPLETable
-	lastVerifyAsyncDur time.Duration
-	lastVerifyPLEWait  time.Duration
+	lastVerify         VerifyComponentTimings
+	lastActDtype       mlx.Dtype
 	loaded             bool
 }
 
@@ -65,6 +78,10 @@ var (
 	noSubgraphCompile bool
 	noAsyncEval       bool
 	profileEnabled    bool
+
+	diagNormFallbacks   atomic.Uint64
+	diagDWConvFallbacks atomic.Uint64
+	diagGDNFallbacks    atomic.Uint64
 )
 
 func initRuntimeFlags() {
@@ -80,13 +97,59 @@ func useSubgraphCompile() bool {
 	return !noSubgraphCompile
 }
 
-// LastVerifyTimings returns the async-eval and host-PLE sync durations from the
+// LastVerifyComponentTimings returns detailed per-component timings from the
 // most recent VerifySpec call when MONO_PROFILE=1 is enabled.
-func (m *Model) LastVerifyTimings() (asyncDur, pleWaitDur time.Duration) {
+func (m *Model) LastVerifyComponentTimings() VerifyComponentTimings {
 	if m == nil {
-		return 0, 0
+		return VerifyComponentTimings{}
 	}
-	return m.lastVerifyAsyncDur, m.lastVerifyPLEWait
+	return m.lastVerify
+}
+
+// DiagSummary returns a short diagnostic string showing activation dtype,
+// quantization breakdown, and any custom Metal kernel fallbacks.
+func (m *Model) DiagSummary() string {
+	if m == nil {
+		return ""
+	}
+	lmInfo := "none"
+	if m.lmHead != nil {
+		if m.lmHead.scales != nil {
+			lmInfo = fmt.Sprintf("%db-%s", m.lmHead.bits, m.lmHead.mode)
+		} else {
+			lmInfo = m.lmHead.weight.Dtype().String()
+		}
+	}
+	packedCount := 0
+	for _, l := range m.layers {
+		if l == nil {
+			continue
+		}
+		if l.AttnConn != nil && l.AttnConn.packedInput != nil {
+			packedCount++
+		}
+		if l.MLPConn != nil && l.MLPConn.packedInput != nil {
+			packedCount++
+		}
+		if l.Linear != nil {
+			if l.Linear.packedQKVZ != nil {
+				packedCount++
+			}
+			if l.Linear.packedBA != nil {
+				packedCount++
+			}
+		}
+		if l.Attention != nil && l.Attention.packedQKV != nil {
+			packedCount++
+		}
+		if l.MoE != nil && l.MoE.shared != nil && l.MoE.shared.packedGateUp != nil {
+			packedCount++
+		}
+	}
+	return fmt.Sprintf("act=%s lm=%s packed=%d fb=(norm:%d dw:%d gdn:%d)",
+		m.lastActDtype, lmInfo, packedCount,
+		diagNormFallbacks.Load(), diagDWConvFallbacks.Load(), diagGDNFallbacks.Load(),
+	)
 }
 
 // Close releases any host-backed PLE mmap regions owned by the model.
@@ -424,9 +487,12 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 	// batches (L <= 8) dispatch ahead with AsyncEval like decode!
 	isLargePrefill := L > 8 && !captureSpec
 	initRuntimeFlags()
-	var asyncDur time.Duration
+	profComp := profileEnabled && captureSpec
+	var comp VerifyComponentTimings
+	comp.PLEWaitDur = m.lastVerify.PLEWaitDur
 
 	emb := m.embed.Forward(inputs)
+	m.lastActDtype = emb.Dtype()
 	rope := newRopeTables(m.ropeConst, m.cfg, B, L, offset, emb.Dtype())
 	hidden := expandStreams(emb, m.cfg)
 
@@ -437,21 +503,54 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 			lc = layerCaches[i]
 		}
 		if layer.PLE != nil {
+			var t0 time.Time
+			if profComp {
+				t0 = time.Now()
+			}
 			hidden = mlx.Add(hidden, layer.PLE.Forward(ctx, hidden, inputs, inputIDsCPU, lc, m.cfg, captureSpec))
+			if profComp {
+				comp.PLECompDur += time.Since(t0)
+			}
 		}
 
+		var t0 time.Time
+		if profComp {
+			t0 = time.Now()
+		}
 		branchIn, attnState := layer.AttnConn.Prepare(ctx, hidden, m.cfg)
+		if profComp {
+			comp.HCDur += time.Since(t0)
+			t0 = time.Now()
+		}
 		var branchOut *mlx.Array
 		if layer.Linear != nil {
 			branchOut = layer.Linear.Forward(ctx, branchIn, lc, m.cfg, captureSpec)
+			if profComp {
+				comp.LinearDur += time.Since(t0)
+				t0 = time.Now()
+			}
 		} else {
 			branchOut = layer.Attention.Forward(ctx, branchIn, lc, rope, offset, m.cfg)
+			if profComp {
+				comp.AttnDur += time.Since(t0)
+				t0 = time.Now()
+			}
 		}
 		hidden = layer.AttnConn.Inject(ctx, attnState, branchOut, m.cfg)
-
 		mlpIn, mlpState := layer.MLPConn.Prepare(ctx, hidden, m.cfg)
+		if profComp {
+			comp.HCDur += time.Since(t0)
+			t0 = time.Now()
+		}
 		mlpOut := layer.MoE.Forward(ctx, mlpIn, m.cfg)
+		if profComp {
+			comp.MoEDur += time.Since(t0)
+			t0 = time.Now()
+		}
 		hidden = layer.MLPConn.Inject(ctx, mlpState, mlpOut, m.cfg)
+		if profComp {
+			comp.HCDur += time.Since(t0)
+		}
 
 		if lc != nil {
 			lc.offset += L
@@ -476,18 +575,15 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 					}
 				}
 			} else if offset > 0 && !noAsyncEval {
-				if profileEnabled && captureSpec {
+				if profComp {
 					tA := time.Now()
 					_ = mlx.AsyncEval(hidden)
-					asyncDur += time.Since(tA)
+					comp.AsyncDur += time.Since(tA)
 				} else {
 					_ = mlx.AsyncEval(hidden)
 				}
 			}
 		}
-	}
-	if captureSpec {
-		m.lastVerifyAsyncDur = asyncDur
 	}
 
 	multiHidden := hidden
@@ -509,11 +605,20 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 
 	// Only project the final token's hidden state through LMHead during normal prefill;
 	// VerifySpec sets allLogits=true to verify all K+1 tokens in one call.
+	var tLM time.Time
+	if profComp {
+		tLM = time.Now()
+	}
 	lmIn := multiHidden
 	if L > 1 && !allLogits {
 		hs := multiHidden.Shape()
 		lmIn = mlx.Slice(multiHidden, []int{0, L - 1, 0}, []int{B, L, hs[2]}, []int{1, 1, 1})
 	}
 	finalHidden := m.outputMix.Reduce(ctx, lmIn, m.cfg)
-	return m.lmHead.Forward(finalHidden), multiHidden
+	outLogits := m.lmHead.Forward(finalHidden)
+	if profComp {
+		comp.LMHeadDur = time.Since(tLM)
+		m.lastVerify = comp
+	}
+	return outLogits, multiHidden
 }

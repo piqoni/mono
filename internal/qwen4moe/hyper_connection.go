@@ -104,7 +104,7 @@ for (uint j = lane * 4; j < uint(W); j += uint(Threads) * 4) {
 func streamRMSNormMetal(x, weight *mlx.Array, eps float32) *mlx.Array {
 	dt := x.Dtype()
 	wdt := weight.Dtype()
-	if (dt != mlx.Bfloat16 && dt != mlx.Float32) || (wdt != mlx.Bfloat16 && wdt != mlx.Float32) {
+	if (dt != mlx.Bfloat16 && dt != mlx.Float16 && dt != mlx.Float32) || (wdt != mlx.Bfloat16 && wdt != mlx.Float16 && wdt != mlx.Float32) {
 		return nil
 	}
 	shape := x.Shape()
@@ -224,9 +224,13 @@ func (n *streamRMSNorm) Forward(ctx context.Context, x *mlx.Array) *mlx.Array {
 	}
 	out := streamRMSNormMetal(x, n.weight, n.eps)
 	if out == nil {
-		if res, err := hcNormComp.Compute(ctx, x, n.weight, n.epsArr); err == nil && len(res) == 1 {
-			out = res[0]
-		} else {
+		diagNormFallbacks.Add(1)
+		if useSubgraphCompile() {
+			if res, err := hcNormComp.Compute(ctx, x, n.weight, n.epsArr); err == nil && len(res) == 1 {
+				out = res[0]
+			}
+		}
+		if out == nil {
 			normed := fast.RMSNorm(x, nil, n.eps, nil)
 			w := n.weight
 			if w.Dtype() != x.Dtype() {

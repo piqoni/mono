@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -252,6 +253,22 @@ func run(args []string) error {
 	}
 	defer engine.Close()
 	term.PrintInfo("loaded %s (%s) in %s", engine.Resolved().Ref, engine.Resolved().Format, time.Since(loadStart).Round(10*time.Millisecond))
+
+	if profPath := os.Getenv("MONO_CPUPROF"); profPath != "" {
+		pf, pfErr := os.Create(profPath)
+		if pfErr != nil {
+			term.PrintError("failed creating MONO_CPUPROF %s: %v", profPath, pfErr)
+		} else if startErr := pprof.StartCPUProfile(pf); startErr != nil {
+			_ = pf.Close()
+			term.PrintError("failed starting CPU profile: %v", startErr)
+		} else {
+			defer func() {
+				pprof.StopCPUProfile()
+				_ = pf.Close()
+				term.PrintInfo("wrote CPU profile to %s", profPath)
+			}()
+		}
+	}
 
 	runner := &shell.Runner{
 		Shell:          cfg.Shell,

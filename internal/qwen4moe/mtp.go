@@ -322,9 +322,9 @@ func (m *Model) VerifySpec(ctx context.Context, verifyTokens *mlx.Array, cache m
 	if profileEnabled && len(m.hostPLE) > 0 {
 		tP := time.Now()
 		inputIDsCPU = m.extractInputIDsCPU(verifyTokens)
-		m.lastVerifyPLEWait = time.Since(tP)
+		m.lastVerify.PLEWaitDur = time.Since(tP)
 	} else {
-		m.lastVerifyPLEWait = 0
+		m.lastVerify.PLEWaitDur = 0
 		inputIDsCPU = m.extractInputIDsCPU(verifyTokens)
 	}
 	return m.forwardChunkFull(ctx, verifyTokens, inputIDsCPU, layerCaches, true, true, true)

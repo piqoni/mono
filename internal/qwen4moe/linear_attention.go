@@ -209,6 +209,7 @@ func (a *linearAttention) Forward(ctx context.Context, x *mlx.Array, cache *laye
 	}
 	convOut := depthwiseConvSiLUMetal(convInput, a.convWeight2D, L)
 	if convOut == nil {
+		diagDWConvFallbacks.Add(1)
 		convOut = silu(mlx.Conv1d(convInput, a.convWeight, 1, 0, 1, a.convGroups))
 	}
 
@@ -228,6 +229,7 @@ func (a *linearAttention) Forward(ctx context.Context, x *mlx.Array, cache *laye
 		B, L, a.numKHeads, a.numVHeads, a.headKDim, a.headVDim, wantInterior,
 	)
 	if !fusedOK {
+		diagGDNFallbacks.Add(1)
 		out, nextState, allStates = a.unfusedGatedDelta(convOut, ba, betaLogits, alphaLogits, state, B, L, wantInterior)
 	}
 	if cache != nil {
@@ -378,7 +380,7 @@ func depthwiseConvSiLUMetal(x, w2d *mlx.Array, outLen int) *mlx.Array {
 		return nil
 	}
 	dt := x.Dtype()
-	if dt != mlx.Bfloat16 && dt != mlx.Float32 {
+	if dt != mlx.Bfloat16 && dt != mlx.Float16 && dt != mlx.Float32 {
 		return nil
 	}
 	if w2d.Dtype() != dt {

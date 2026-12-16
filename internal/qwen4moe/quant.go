@@ -350,10 +350,11 @@ func packLinears(layers ...*linearLayer) *packedLinear {
 		return nil
 	}
 	first := layers[0]
-	if first == nil || first.bias != nil || first.qbiases != nil {
+	if first == nil || first.bias != nil {
 		return nil
 	}
 	isQuant := first.scales != nil
+	hasQBiases := first.qbiases != nil
 	wCols := first.weight.Shape()[1]
 	sCols := 0
 	if isQuant {
@@ -361,19 +362,22 @@ func packLinears(layers ...*linearLayer) *packedLinear {
 	}
 
 	ws := make([]*mlx.Array, len(layers))
-	var ss []*mlx.Array
+	var ss, qbs []*mlx.Array
 	if isQuant {
 		ss = make([]*mlx.Array, len(layers))
+		if hasQBiases {
+			qbs = make([]*mlx.Array, len(layers))
+		}
 	}
 	splits := make([]int, len(layers))
 	gScales := make([]*mlx.Array, len(layers))
 	outTotal := 0
 
 	for i, l := range layers {
-		if l == nil || l.bias != nil || l.qbiases != nil {
+		if l == nil || l.bias != nil {
 			return nil
 		}
-		if (l.scales != nil) != isQuant {
+		if (l.scales != nil) != isQuant || (l.qbiases != nil) != hasQBiases {
 			return nil
 		}
 		if l.weight.Shape()[1] != wCols || l.weight.Dtype() != first.weight.Dtype() {
@@ -385,6 +389,12 @@ func packLinears(layers ...*linearLayer) *packedLinear {
 				return nil
 			}
 			ss[i] = l.scales
+			if hasQBiases {
+				if l.qbiases.Shape()[1] != sCols || l.qbiases.Dtype() != first.qbiases.Dtype() {
+					return nil
+				}
+				qbs[i] = l.qbiases
+			}
 		}
 		ws[i] = l.weight
 		gScales[i] = l.globalScale
@@ -399,6 +409,9 @@ func packLinears(layers ...*linearLayer) *packedLinear {
 	}
 	if isQuant {
 		base.scales = mustConcatAxis(ss, 0)
+		if hasQBiases {
+			base.qbiases = mustConcatAxis(qbs, 0)
+		}
 		base.groupSize = first.groupSize
 		base.bits = first.bits
 		base.mode = first.mode

@@ -219,6 +219,7 @@ func (m *Model) materializeDerivedWeights() error {
 		if p.base != nil {
 			add(p.base.weight)
 			add(p.base.scales)
+			add(p.base.qbiases)
 			add(p.base.weightT)
 		}
 		for _, gs := range p.gScales {
