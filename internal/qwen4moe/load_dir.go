@@ -3,6 +3,7 @@ package qwen4moe
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -48,10 +49,19 @@ func (m *Model) LoadWeightsFromDir(ctx context.Context, modelDir string) error {
 		}
 	}
 
-	// 2. Open host-backed mmap PLE tables (NVFP4 shards stay off GPU).
+	// 2. Open host-backed mmap PLE tables (NVFP4 shards stay off GPU unless we have
+	//    plenty of unified memory headroom to keep PLE GPU-resident with zero CPU sync).
 	hostPLE, skippedPLE, err := openHostPLETablesFromIndex(m.cfg, indices, prefixRoot)
 	if err != nil {
 		return err
+	}
+	var pleBytes uint64
+	for _, idx := range indices {
+		for name, meta := range idx.tensors {
+			if skippedPLE[name] && meta.DataOffsets[1] > meta.DataOffsets[0] {
+				pleBytes += uint64(meta.DataOffsets[1] - meta.DataOffsets[0])
+			}
+		}
 	}
 	m.hostPLE = hostPLE
 
@@ -119,6 +129,51 @@ func (m *Model) LoadWeightsFromDir(ctx context.Context, modelDir string) error {
 	if err := flushEval(); err != nil {
 		_ = m.Close()
 		return fmt.Errorf("qwen4moe: materialize weights: %w", err)
+	}
+
+	// 3b. Promote PLE shards to GPU memory automatically if unified memory has >= 4 GiB
+	//     headroom beyond active weights + PLE tables (eliminates per-token CPU sync stalls
+	//     and unlocks full async CPU/GPU pipelining). Override with MONO_PLE_HOST=1 or 0.
+	if len(m.hostPLE) > 0 && shouldPromotePLEToGPU(pleBytes) {
+		_ = closeHostPLETables(m.hostPLE)
+		m.hostPLE = nil
+		for _, idx := range indices {
+			needPLE := false
+			for name := range idx.tensors {
+				if skippedPLE[name] {
+					needPLE = true
+					break
+				}
+			}
+			if !needPLE {
+				continue
+			}
+			loaded, _, err := mlx.LoadWeightFileWithMetadata(idx.path)
+			if err != nil {
+				_ = m.Close()
+				return fmt.Errorf("qwen4moe: load PLE %s: %w", filepath.Base(idx.path), err)
+			}
+			for name, arr := range loaded {
+				if !skippedPLE[name] {
+					if arr != nil && weights[name] != arr {
+						arr.Free()
+					}
+					continue
+				}
+				weights[name] = arr
+				pendingEval = append(pendingEval, arr)
+			}
+			if len(pendingEval) >= 256 {
+				if err := flushEval(); err != nil {
+					_ = m.Close()
+					return fmt.Errorf("qwen4moe: materialize PLE weights: %w", err)
+				}
+			}
+		}
+		if err := flushEval(); err != nil {
+			_ = m.Close()
+			return fmt.Errorf("qwen4moe: materialize PLE weights: %w", err)
+		}
 	}
 
 	// 4. Assemble layers and eagerly materialize all derived weights (weight+1,
@@ -211,6 +266,7 @@ func (m *Model) materializeDerivedWeights() error {
 			addLinear(l.Linear.inProjA)
 			addLinear(l.Linear.outProj)
 			add(l.Linear.convWeight)
+			add(l.Linear.convWeight2D)
 			add(l.Linear.aExp)
 			add(l.Linear.qkScale)
 			add(l.Linear.qScale)
@@ -285,9 +341,78 @@ func (m *Model) materializeDerivedWeights() error {
 			for _, hm := range l.PLE.headModuli {
 				add(hm)
 			}
+			add(l.PLE.shardRowsArr)
+			add(l.PLE.zeroIDArr)
+			for _, si := range l.PLE.shardIdxArrs {
+				add(si)
+			}
 			for _, sh := range l.PLE.shards {
 				if sh != nil {
 					add(sh.globalScale)
+				}
+			}
+		}
+	}
+
+	if m.mtp != nil {
+		if m.mtp.embeddingNorm != nil {
+			add(m.mtp.embeddingNorm.weight)
+		}
+		if m.mtp.hiddenNorm != nil {
+			add(m.mtp.hiddenNorm.weight)
+		}
+		addLinear(m.mtp.fcEmbedding)
+		addLinear(m.mtp.fcHidden)
+		addHC(m.mtp.mixer)
+		if m.mtp.draftHead != nil && m.mtp.draftHead != m.lmHead {
+			add(m.mtp.draftHead.weight)
+			add(m.mtp.draftHead.scales)
+			add(m.mtp.draftHead.qbiases)
+		}
+		if m.mtp.layer != nil {
+			addHC(m.mtp.layer.AttnConn)
+			addHC(m.mtp.layer.MLPConn)
+			if m.mtp.layer.Attention != nil {
+				addPacked(m.mtp.layer.Attention.packedQKV)
+				addLinear(m.mtp.layer.Attention.qProj)
+				addLinear(m.mtp.layer.Attention.kProj)
+				addLinear(m.mtp.layer.Attention.vProj)
+				addLinear(m.mtp.layer.Attention.oProj)
+				add(m.mtp.layer.Attention.zeroF32)
+				add(m.mtp.layer.Attention.invSqrtIdx)
+				if m.mtp.layer.Attention.qNorm != nil {
+					add(m.mtp.layer.Attention.qNorm.weight)
+				}
+				if m.mtp.layer.Attention.kNorm != nil {
+					add(m.mtp.layer.Attention.kNorm.weight)
+				}
+				if m.mtp.layer.Attention.indexer != nil {
+					addLinear(m.mtp.layer.Attention.indexer.qkProj)
+					if m.mtp.layer.Attention.indexer.qNorm != nil {
+						add(m.mtp.layer.Attention.indexer.qNorm.weight)
+					}
+					if m.mtp.layer.Attention.indexer.kNorm != nil {
+						add(m.mtp.layer.Attention.indexer.kNorm.weight)
+					}
+				}
+			}
+			if m.mtp.layer.MoE != nil {
+				addLinear(m.mtp.layer.MoE.gate)
+				addLinear(m.mtp.layer.MoE.sharedGate)
+				add(m.mtp.layer.MoE.topKIdx)
+				if m.mtp.layer.MoE.gateUp != nil {
+					add(m.mtp.layer.MoE.gateUp.weight)
+					add(m.mtp.layer.MoE.gateUp.globalScale)
+				}
+				if m.mtp.layer.MoE.down != nil {
+					add(m.mtp.layer.MoE.down.weight)
+					add(m.mtp.layer.MoE.down.globalScale)
+				}
+				if m.mtp.layer.MoE.shared != nil {
+					addPacked(m.mtp.layer.MoE.shared.packedGateUp)
+					addLinear(m.mtp.layer.MoE.shared.gateProj)
+					addLinear(m.mtp.layer.MoE.shared.upProj)
+					addLinear(m.mtp.layer.MoE.shared.downProj)
 				}
 			}
 		}
@@ -304,6 +429,22 @@ func (m *Model) materializeDerivedWeights() error {
 		}
 	}
 	return nil
+}
+
+func shouldPromotePLEToGPU(pleBytes uint64) bool {
+	if v := os.Getenv("MONO_PLE_HOST"); v != "" {
+		return v == "0" || v == "false"
+	}
+	if pleBytes == 0 || !mlx.Metal.IsAvailable() {
+		return false
+	}
+	info, err := mlx.Metal.DeviceInfo()
+	if err != nil || info.MaxRecommendedWorkingSetSize == 0 {
+		return false
+	}
+	active := uint64(mlx.GetActiveMemory())
+	const headroom = 4 * 1024 * 1024 * 1024 // keep >= 4 GiB for KV cache + activations
+	return active+pleBytes+headroom <= uint64(info.MaxRecommendedWorkingSetSize)
 }
 
 func configureWiredMemory() {

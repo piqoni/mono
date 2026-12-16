@@ -46,6 +46,16 @@ type layerCache struct {
 	pleConvWidth    int
 	pleConvChannels int
 	pleEOSTokenID   int64
+
+	// Speculative verification rollback snapshots (populated only during VerifySpec
+	// and cleared immediately by CommitSpec).
+	specBaseOffset    int
+	specConvWindow    *mlx.Array // [B, convTail + V, convDim]
+	specSSMInterior   *mlx.Array // [V-1, B, Hv, Dv, Dk] float32
+	specSSMEnd        *mlx.Array // [B, Hv, Dv, Dk] float32
+	specPLETokWindow  *mlx.Array // [B, pleTokenWidth + V] int64 (GPU path)
+	specPLETokWinCPU  []int64    // [B * (pleTokenWidth + V)] int64 (CPU path)
+	specPLEConvWindow *mlx.Array // [B, pleConvWidth + V, hc*H]
 }
 
 var (
@@ -101,6 +111,90 @@ func (c *layerCache) Reset() {
 	c.pleTokenHist = nil
 	c.pleTokenHistCPU = nil
 	c.pleConvHist = nil
+	c.clearSpecState()
+}
+
+func (c *layerCache) clearSpecState() {
+	c.specBaseOffset = 0
+	c.specConvWindow = nil
+	c.specSSMInterior = nil
+	c.specSSMEnd = nil
+	c.specPLETokWindow = nil
+	c.specPLETokWinCPU = nil
+	c.specPLEConvWindow = nil
+}
+
+// RewindKV rewinds a full-attention layerCache (such as the MTP draft cache)
+// back to targetOffset in O(1).
+func (c *layerCache) RewindKV(targetOffset int, ratio int) {
+	if targetOffset < 0 {
+		targetOffset = 0
+	}
+	if targetOffset < c.kvOffset {
+		c.kvOffset = targetOffset
+	}
+	if targetOffset < c.rawIdxOffset {
+		c.rawIdxOffset = targetOffset
+	}
+	if ratio > 0 {
+		maxBlocks := targetOffset / ratio
+		if maxBlocks < c.compBlocks {
+			c.compBlocks = maxBlocks
+		}
+	}
+	if targetOffset < c.offset {
+		c.offset = targetOffset
+	}
+}
+
+// CommitSpec finalizes nAccepted (1 <= nAccepted <= V) verified tokens on this
+// layerCache in O(1), slicing exact conv/SSM/PLE states at nAccepted and
+// discarding any rejected speculative tail.
+func (c *layerCache) CommitSpec(nAccepted, verifyLen, convTail, idxRatio int) {
+	targetOffset := c.specBaseOffset + nAccepted
+	if c.isFull {
+		c.RewindKV(targetOffset, idxRatio)
+	}
+	if c.isLinear {
+		if c.specConvWindow != nil && convTail > 0 {
+			ws := c.specConvWindow.Shape()
+			B, D := ws[0], ws[2]
+			c.convState = mlx.Slice(c.specConvWindow, []int{0, nAccepted, 0}, []int{B, nAccepted + convTail, D}, []int{1, 1, 1})
+		}
+		if nAccepted >= verifyLen {
+			if c.specSSMEnd != nil {
+				c.ssmState = c.specSSMEnd
+			}
+		} else if c.specSSMInterior != nil && nAccepted > 0 {
+			is := c.specSSMInterior.Shape()
+			st := mlx.Slice(c.specSSMInterior, []int{nAccepted - 1, 0, 0, 0, 0}, []int{nAccepted, is[1], is[2], is[3], is[4]}, []int{1, 1, 1, 1, 1})
+			c.ssmState = mlx.SqueezeAxis(st, 0)
+		}
+	}
+	if c.hasPLE {
+		if c.specPLETokWindow != nil && c.pleTokenWidth > 0 {
+			ts := c.specPLETokWindow.Shape()
+			B := ts[0]
+			c.pleTokenHist = mlx.Slice(c.specPLETokWindow, []int{0, nAccepted}, []int{B, nAccepted + c.pleTokenWidth}, []int{1, 1})
+		}
+		if len(c.specPLETokWinCPU) > 0 && c.pleTokenWidth > 0 {
+			winLen := c.pleTokenWidth + verifyLen
+			B := len(c.specPLETokWinCPU) / winLen
+			hist := make([]int64, B*c.pleTokenWidth)
+			for b := 0; b < B; b++ {
+				src := c.specPLETokWinCPU[b*winLen+nAccepted : b*winLen+nAccepted+c.pleTokenWidth]
+				copy(hist[b*c.pleTokenWidth:(b+1)*c.pleTokenWidth], src)
+			}
+			c.pleTokenHistCPU = hist
+		}
+		if c.specPLEConvWindow != nil && c.pleConvWidth > 0 {
+			cs := c.specPLEConvWindow.Shape()
+			B := cs[0]
+			c.pleConvHist = mlx.Slice(c.specPLEConvWindow, []int{0, nAccepted, 0}, []int{B, nAccepted + c.pleConvWidth, c.pleConvChannels}, []int{1, 1, 1})
+		}
+	}
+	c.offset = targetOffset
+	c.clearSpecState()
 }
 
 func (c *layerCache) Close() error {

@@ -620,17 +620,19 @@ func loadExpertProjection(cfg *Config, tensors map[string]*mlx.Array, base strin
 	return p, nil
 }
 
-func (p *expertProjection) Forward(x, indices *mlx.Array, sorted bool) *mlx.Array {
-	var out *mlx.Array
+func (p *expertProjection) ForwardRaw(x, indices *mlx.Array, sorted bool) *mlx.Array {
 	if p.scales != nil {
-		out = mlx.GatherQMM(
+		return mlx.GatherQMM(
 			x, p.weight, p.scales, p.qbiases,
 			nil, indices, true,
 			mlx.OptInt(p.groupSize), mlx.OptInt(p.bits), p.mode, sorted,
 		)
-	} else {
-		out = mlx.GatherMM(x, p.weight, nil, indices, sorted)
 	}
+	return mlx.GatherMM(x, p.weight, nil, indices, sorted)
+}
+
+func (p *expertProjection) Forward(x, indices *mlx.Array, sorted bool) *mlx.Array {
+	out := p.ForwardRaw(x, indices, sorted)
 	if p.globalScale != nil {
 		var gs *mlx.Array
 		if p.globalScalePerExp {

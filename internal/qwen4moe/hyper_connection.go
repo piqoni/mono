@@ -3,6 +3,7 @@ package qwen4moe
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/tmc/mlx-go/mlx"
@@ -11,12 +12,129 @@ import (
 )
 
 var (
-	hcCompileOnce sync.Once
-	hcSiLUComp    *mlxcompile.Compiled
-	hcMixComp     *mlxcompile.Compiled
-	hcInjectComp  *mlxcompile.Compiled
-	hcNormComp    *mlxcompile.Compiled
+	hcCompileOnce   sync.Once
+	hcSiLUComp      *mlxcompile.Compiled
+	hcMixComp       *mlxcompile.Compiled
+	hcInjectComp    *mlxcompile.Compiled
+	hcNormComp      *mlxcompile.Compiled
+	streamNormOnce  sync.Once
+	streamNormKern  *fast.Kernel
+	streamNormErr   error
 )
+
+func getStreamRMSNormMetalKernel() (*fast.Kernel, error) {
+	streamNormOnce.Do(func() {
+		const header = `
+#pragma METAL fp contract(off)
+`
+		const source = `
+uint row = threadgroup_position_in_grid.x;
+uint lane = thread_index_in_threadgroup;
+uint simd_lane = thread_index_in_simdgroup;
+uint simd_group = simdgroup_index_in_threadgroup;
+threadgroup float partial[32];
+
+const float eps = as_type<float>(int(EpsBits));
+const float recip = as_type<float>(int(RecipW));
+
+size_t base = size_t(row) * W;
+float acc = 0.0f;
+uint i = lane * 4;
+for (; i + 3 < uint(W); i += uint(Threads) * 4) {
+  acc += float(x[base + i]) * float(x[base + i]);
+  acc += float(x[base + i + 1]) * float(x[base + i + 1]);
+  acc += float(x[base + i + 2]) * float(x[base + i + 2]);
+  acc += float(x[base + i + 3]) * float(x[base + i + 3]);
+}
+for (; i < uint(W); ++i) {
+  acc += float(x[base + i]) * float(x[base + i]);
+}
+
+acc = simd_sum(acc);
+if (simd_group == 0) {
+  partial[simd_lane] = 0.0f;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd_lane == 0) {
+  partial[simd_group] = acc;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd_group == 0) {
+  acc = simd_sum(partial[simd_lane]);
+  if (simd_lane == 0) {
+    partial[0] = 1.0f / metal::precise::sqrt(acc * recip + eps);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float inv = partial[0];
+
+size_t wbase = size_t(row % uint(C)) * W;
+for (uint j = lane * 4; j < uint(W); j += uint(Threads) * 4) {
+  for (uint k = 0; k < 4; ++k) {
+    float v = float(x[base + j + k]) * inv * float(w[wbase + j + k]);
+    out[base + j + k] = static_cast<T>(v);
+  }
+}
+`
+		streamNormKern, streamNormErr = fast.MetalKernelWithHeader(
+			"qwen4_stream_rms_norm",
+			[]string{"x", "w"},
+			[]string{"out"},
+			source,
+			header,
+			true,
+			false,
+		)
+	})
+	return streamNormKern, streamNormErr
+}
+
+func streamRMSNormMetal(x, weight *mlx.Array, eps float32) *mlx.Array {
+	dt := x.Dtype()
+	wdt := weight.Dtype()
+	if (dt != mlx.Bfloat16 && dt != mlx.Float32) || (wdt != mlx.Bfloat16 && wdt != mlx.Float32) {
+		return nil
+	}
+	shape := x.Shape()
+	if len(shape) != 4 || shape[2] < 1 || shape[3] < 1 {
+		return nil
+	}
+	streams, width := shape[2], shape[3]
+	if width%4 != 0 || width/4 > 1024 {
+		return nil
+	}
+	rows := shape[0] * shape[1] * streams
+	threads := ((width/4 + 31) / 32) * 32
+	if rows < 1 || rows > math.MaxInt32/threads {
+		return nil
+	}
+	kern, err := getStreamRMSNormMetalKernel()
+	if err != nil || kern == nil {
+		return nil
+	}
+	outs, err := kern.ApplyWithOptions(
+		[]*mlx.Array{x, weight},
+		fast.ApplyOptions{
+			Grid:         [3]int{threads * rows, 1, 1},
+			ThreadGroup:  [3]int{threads, 1, 1},
+			OutputShapes: [][]int{shape},
+			OutputDtypes: []mlx.Dtype{dt},
+			TemplateArgs: []fast.TemplateArg{
+				fast.Dtype("T", dt),
+				fast.Dtype("WT", wdt),
+				fast.Int("W", width),
+				fast.Int("C", streams),
+				fast.Int("Threads", threads),
+				fast.Int("EpsBits", int(int32(math.Float32bits(eps)))),
+				fast.Int("RecipW", int(int32(math.Float32bits(1.0/float32(width))))),
+			},
+		},
+	)
+	if err != nil || len(outs) != 1 {
+		return nil
+	}
+	return outs[0]
+}
 
 func initHCCompiled() {
 	hcCompileOnce.Do(func() {
@@ -90,16 +208,18 @@ func (n *streamRMSNorm) Forward(ctx context.Context, x *mlx.Array) *mlx.Array {
 		reshaped = append(reshaped, n.hcCount, n.hiddenDim)
 		x = mlx.Reshape(x, reshaped...)
 	}
-	var out *mlx.Array
-	if res, err := hcNormComp.Compute(ctx, x, n.weight, n.epsArr); err == nil && len(res) == 1 {
-		out = res[0]
-	} else {
-		normed := fast.RMSNorm(x, nil, n.eps, nil)
-		w := n.weight
-		if w.Dtype() != x.Dtype() {
-			w = mlx.Astype(w, x.Dtype())
+	out := streamRMSNormMetal(x, n.weight, n.eps)
+	if out == nil {
+		if res, err := hcNormComp.Compute(ctx, x, n.weight, n.epsArr); err == nil && len(res) == 1 {
+			out = res[0]
+		} else {
+			normed := fast.RMSNorm(x, nil, n.eps, nil)
+			w := n.weight
+			if w.Dtype() != x.Dtype() {
+				w = mlx.Astype(w, x.Dtype())
+			}
+			out = mlx.Multiply(normed, w)
 		}
-		out = mlx.Multiply(normed, w)
 	}
 	if flat {
 		return mlx.Reshape(out, origShape...)

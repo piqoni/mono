@@ -137,8 +137,12 @@ func TestShouldSkipTensor(t *testing.T) {
 	if !shouldSkipTensor("model.visual.blocks.0.attn.qkv.weight") {
 		t.Fatal("expected model.visual.* to be skipped")
 	}
+	if shouldSkipTensor("mtp.layers.0.self_attn.q_proj.weight") {
+		t.Fatal("mtp.* should be loaded by default for MTP speculative decoding")
+	}
+	t.Setenv("MONO_NO_MTP", "1")
 	if !shouldSkipTensor("mtp.layers.0.self_attn.q_proj.weight") {
-		t.Fatal("expected mtp.* to be skipped")
+		t.Fatal("expected mtp.* to be skipped when MONO_NO_MTP=1")
 	}
 	if shouldSkipTensor("model.language_model.layers.0.linear_attn.in_proj_qkv.weight") {
 		t.Fatal("language_model tensor should not be skipped")

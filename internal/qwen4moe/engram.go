@@ -39,6 +39,9 @@ type PLE struct {
 
 	shards        []*embeddingLayer
 	shardRows     int64
+	shardRowsArr  *mlx.Array
+	zeroIDArr     *mlx.Array
+	shardIdxArrs  []*mlx.Array
 	hostEmbedding *hostPLETable
 }
 
@@ -161,6 +164,17 @@ func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string, hostTabl
 		headModuli[h] = mlx.TakeAxis(headVocabSizes, mlx.ScalarInt32(int32(h)), 0)
 	}
 
+	var shardRowsArr, zeroIDArr *mlx.Array
+	var shardIdxArrs []*mlx.Array
+	if len(shards) > 0 {
+		shardRowsArr = mustScalarInt64(shardRows)
+		zeroIDArr = mustScalarInt64(0)
+		shardIdxArrs = make([]*mlx.Array, len(shards))
+		for i := range shards {
+			shardIdxArrs[i] = mustScalarInt64(int64(i))
+		}
+	}
+
 	actDtype := normKey.weight.Dtype()
 	return &PLE{
 		convWeight:       convW,
@@ -182,6 +196,9 @@ func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string, hostTabl
 		gateEps:          mustScalarAs(1e-6, actDtype),
 		shards:           shards,
 		shardRows:        shardRows,
+		shardRowsArr:     shardRowsArr,
+		zeroIDArr:        zeroIDArr,
+		shardIdxArrs:     shardIdxArrs,
 		hostEmbedding:    hostTable,
 	}, nil
 }
@@ -280,15 +297,13 @@ func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
 	if p.hostEmbedding != nil {
 		return p.hostEmbedding.lookup(globalIDs)
 	}
-	rows := mustScalarInt64(p.shardRows)
-	shardIDs := mlx.FloorDivide(globalIDs, rows)
-	localIDs := mlx.Remainder(globalIDs, rows)
-	zeroID := mustScalarInt64(0)
+	shardIDs := mlx.FloorDivide(globalIDs, p.shardRowsArr)
+	localIDs := mlx.Remainder(globalIDs, p.shardRowsArr)
 
 	var result *mlx.Array
 	for i, shard := range p.shards {
-		mask := mlx.Equal(shardIDs, mustScalarInt64(int64(i)))
-		indices := mlx.Astype(mlx.Where(mask, localIDs, zeroID), mlx.Int32)
+		mask := mlx.Equal(shardIDs, p.shardIdxArrs[i])
+		indices := mlx.Astype(mlx.Where(mask, localIDs, p.zeroIDArr), mlx.Int32)
 		vals := shard.Forward(indices)
 		vals = mlx.Multiply(vals, mlx.Astype(mlx.ExpandDims(mask, -1), vals.Dtype()))
 		if result == nil {
@@ -300,7 +315,7 @@ func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
 	return result
 }
 
-func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDsCPU []int32, cache *layerCache, cfg *Config) *mlx.Array {
+func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDsCPU []int32, cache *layerCache, cfg *Config, captureSpec bool) *mlx.Array {
 	s := hidden.Shape()
 	B, L := s[0], s[1]
 	hc := int(cfg.HCCount)
@@ -309,6 +324,8 @@ func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDs
 
 	var emb *mlx.Array
 	var tokens64 *mlx.Array
+	var tokWindowGPU *mlx.Array
+	var tokWindowCPU []int64
 	usedCPUHash := false
 
 	if p.hostEmbedding != nil && len(p.multCPU) > 0 && len(inputIDsCPU) == B*L {
@@ -320,6 +337,19 @@ func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDs
 			for i := range hist {
 				hist[i] = cfg.EOSTokenID
 			}
+		}
+		if captureSpec && L > 1 && cache != nil {
+			// Preserve [hist | inputIDs] window without mutating cache.pleTokenHistCPU yet.
+			histW := int(cfg.NGramSize - 1)
+			tokWindowCPU = make([]int64, B*(histW+L))
+			histCopy := append([]int64(nil), hist...)
+			for b := 0; b < B; b++ {
+				copy(tokWindowCPU[b*(histW+L):b*(histW+L)+histW], hist[b*histW:(b+1)*histW])
+				for t := 0; t < L; t++ {
+					tokWindowCPU[b*(histW+L)+histW+t] = int64(inputIDsCPU[b*L+t])
+				}
+			}
+			hist = histCopy
 		}
 		numHeads := int((cfg.NGramSize - 1) * cfg.HeadsPerNGram)
 		ids := computePLEHashesCPU(
@@ -338,6 +368,9 @@ func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDs
 		}
 		var hashes *mlx.Array
 		hashes, tokens64 = p.hashes(inputIDs, tokHist, cfg)
+		if captureSpec && L > 1 && cache != nil {
+			tokWindowGPU = mustConcatAxis([]*mlx.Array{tokHist, tokens64}, 1)
+		}
 		emb = mlx.Reshape(p.lookup(hashes), B, L, H)
 	}
 
@@ -376,7 +409,11 @@ func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDs
 	conv = mlx.Reshape(silu(conv), B, L, hc, H)
 
 	if cache != nil {
-		if usedCPUHash {
+		if captureSpec && L > 1 {
+			cache.specPLETokWindow = tokWindowGPU
+			cache.specPLETokWinCPU = tokWindowCPU
+			cache.specPLEConvWindow = convWindow
+		} else if usedCPUHash {
 			cache.putPLEConvHistory(convInput)
 		} else {
 			cache.putPLEHistory(tokens64, convInput)

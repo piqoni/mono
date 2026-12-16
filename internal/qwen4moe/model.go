@@ -3,6 +3,7 @@ package qwen4moe
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/models"
@@ -50,6 +51,7 @@ type Model struct {
 	layers    []*Layer
 	outputMix *hyperConnection
 	lmHead    *linearLayer
+	mtp       *MTPHead
 	hostPLE   map[string]*hostPLETable
 	loaded    bool
 }
@@ -106,9 +108,13 @@ func (m *Model) Sanitize(weights map[string]*mlx.Array) map[string]*mlx.Array {
 }
 
 func shouldSkipTensor(name string) bool {
-	return strings.HasPrefix(name, "model.visual.") ||
-		strings.HasPrefix(name, "visual.") ||
-		strings.HasPrefix(name, "mtp.")
+	if strings.HasPrefix(name, "model.visual.") || strings.HasPrefix(name, "visual.") {
+		return true
+	}
+	if os.Getenv("MONO_NO_MTP") == "1" && strings.HasPrefix(name, "mtp.") {
+		return true
+	}
+	return false
 }
 
 func (m *Model) LoadWeights(weightFiles ...string) error {
@@ -179,6 +185,9 @@ func (m *Model) LoadWeightsFromMap(weights map[string]*mlx.Array) error {
 		m.layers[i] = l
 	}
 	m.ropeConst = newRopeConstants(m.cfg)
+	if mtp, err := m.tryLoadMTP(weights); err == nil {
+		m.mtp = mtp
+	}
 	m.loaded = true
 	return nil
 }
@@ -263,6 +272,56 @@ type cacheListCarrier interface {
 	Caches() []models.Cache
 }
 
+func (m *Model) extractLayerCaches(cache models.Cache) []*layerCache {
+	carrier, ok := cache.(cacheListCarrier)
+	if !ok {
+		return nil
+	}
+	raw := carrier.Caches()
+	if len(raw) != len(m.layers) {
+		return nil
+	}
+	out := make([]*layerCache, len(raw))
+	for i, rc := range raw {
+		if lc, ok := rc.(*layerCache); ok {
+			out[i] = lc
+		}
+	}
+	return out
+}
+
+func (m *Model) extractInputIDsCPU(inputs *mlx.Array) []int32 {
+	if len(m.hostPLE) == 0 {
+		return nil
+	}
+	s := inputs.Shape()
+	B, L := s[0], s[1]
+	idSrc := inputs
+	if idSrc.Dtype() != mlx.Int32 {
+		idSrc = mlx.Astype(idSrc, mlx.Int32)
+	}
+	if err := mlx.Eval(idSrc); err == nil {
+		if ids, err := mlx.ToSlice[int32](idSrc); err == nil && len(ids) == B*L {
+			return ids
+		}
+	}
+	return nil
+}
+
+func sliceInputIDsCPU(all []int32, B, L, start, end int) []int32 {
+	if len(all) != B*L {
+		return nil
+	}
+	if B == 1 {
+		return all[start:end]
+	}
+	out := make([]int32, 0, B*(end-start))
+	for b := 0; b < B; b++ {
+		out = append(out, all[b*L+start:b*L+end]...)
+	}
+	return out
+}
+
 // Forward runs one prefill or decode step and returns logits for the next token.
 // Long prefills (L > prefillChunkSize) are processed in chunks with periodic
 // per-layer-group Eval so Metal command buffer memory stays bounded, matching
@@ -275,39 +334,14 @@ func (m *Model) Forward(ctx context.Context, inputs *mlx.Array, cache models.Cac
 		ctx = context.Background()
 	}
 
-	var layerCaches []*layerCache
-	if carrier, ok := cache.(cacheListCarrier); ok {
-		raw := carrier.Caches()
-		if len(raw) == len(m.layers) {
-			layerCaches = make([]*layerCache, len(raw))
-			for i, rc := range raw {
-				if lc, ok := rc.(*layerCache); ok {
-					layerCaches[i] = lc
-				}
-			}
-		}
-	}
-
+	layerCaches := m.extractLayerCaches(cache)
 	s := inputs.Shape()
 	B, L := s[0], s[1]
-
-	// Extract input token IDs on CPU once before running any layers so host-backed
-	// PLE can compute n-gram hashes in Go with ZERO mid-forward GPU stalls!
-	var inputIDsCPU []int32
-	if len(m.hostPLE) > 0 {
-		idSrc := inputs
-		if idSrc.Dtype() != mlx.Int32 {
-			idSrc = mlx.Astype(idSrc, mlx.Int32)
-		}
-		if err := mlx.Eval(idSrc); err == nil {
-			if ids, err := mlx.ToSlice[int32](idSrc); err == nil && len(ids) == B*L {
-				inputIDsCPU = ids
-			}
-		}
-	}
+	inputIDsCPU := m.extractInputIDsCPU(inputs)
 
 	if L <= prefillChunkSize {
-		return m.forwardChunk(ctx, inputs, inputIDsCPU, layerCaches, true), cache
+		logits, _ := m.forwardChunkFull(ctx, inputs, inputIDsCPU, layerCaches, true, false, false)
+		return logits, cache
 	}
 
 	var logits *mlx.Array
@@ -317,19 +351,9 @@ func (m *Model) Forward(ctx context.Context, inputs *mlx.Array, cache models.Cac
 			end = L
 		}
 		chunk := mlx.Slice(inputs, []int{0, start}, []int{B, end}, []int{1, 1})
-		var chunkCPU []int32
-		if len(inputIDsCPU) == B*L {
-			if B == 1 {
-				chunkCPU = inputIDsCPU[start:end]
-			} else {
-				chunkCPU = make([]int32, 0, B*(end-start))
-				for b := 0; b < B; b++ {
-					chunkCPU = append(chunkCPU, inputIDsCPU[b*L+start:b*L+end]...)
-				}
-			}
-		}
+		chunkCPU := sliceInputIDsCPU(inputIDsCPU, B, L, start, end)
 		isLast := end == L
-		logits = m.forwardChunk(ctx, chunk, chunkCPU, layerCaches, isLast)
+		logits, _ = m.forwardChunkFull(ctx, chunk, chunkCPU, layerCaches, isLast, false, false)
 		if !isLast {
 			mlx.ClearCache()
 		}
@@ -337,7 +361,13 @@ func (m *Model) Forward(ctx context.Context, inputs *mlx.Array, cache models.Cac
 	return logits, cache
 }
 
-func (m *Model) forwardChunk(ctx context.Context, inputs *mlx.Array, inputIDsCPU []int32, layerCaches []*layerCache, computeLogits bool) *mlx.Array {
+// forwardChunkFull runs one chunk through all layers.
+//   - computeLogits: run outputMix + lmHead
+//   - allLogits: project all L tokens (used by VerifySpec); otherwise only the last token
+//   - captureSpec: capture interior conv/SSM/PLE states for O(1) speculative rollback
+//
+// Returns (logits, multiStreamHidden).
+func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputIDsCPU []int32, layerCaches []*layerCache, computeLogits, allLogits, captureSpec bool) (*mlx.Array, *mlx.Array) {
 	offset := 0
 	if len(layerCaches) > 0 && layerCaches[0] != nil {
 		offset = layerCaches[0].offset
@@ -345,7 +375,9 @@ func (m *Model) forwardChunk(ctx context.Context, inputs *mlx.Array, inputIDsCPU
 
 	s := inputs.Shape()
 	B, L := s[0], s[1]
-	isPrefill := L > 1
+	// Only treat large non-speculative prefills as sync-chunked prefill; small verify
+	// batches (L <= 8) dispatch ahead with AsyncEval like decode!
+	isLargePrefill := L > 8 && !captureSpec
 
 	emb := m.embed.Forward(inputs)
 	rope := newRopeTables(m.ropeConst, m.cfg, B, L, offset, emb.Dtype())
@@ -358,13 +390,13 @@ func (m *Model) forwardChunk(ctx context.Context, inputs *mlx.Array, inputIDsCPU
 			lc = layerCaches[i]
 		}
 		if layer.PLE != nil {
-			hidden = mlx.Add(hidden, layer.PLE.Forward(ctx, hidden, inputs, inputIDsCPU, lc, m.cfg))
+			hidden = mlx.Add(hidden, layer.PLE.Forward(ctx, hidden, inputs, inputIDsCPU, lc, m.cfg, captureSpec))
 		}
 
 		branchIn, attnState := layer.AttnConn.Prepare(ctx, hidden, m.cfg)
 		var branchOut *mlx.Array
 		if layer.Linear != nil {
-			branchOut = layer.Linear.Forward(ctx, branchIn, lc, m.cfg)
+			branchOut = layer.Linear.Forward(ctx, branchIn, lc, m.cfg, captureSpec)
 		} else {
 			branchOut = layer.Attention.Forward(ctx, branchIn, lc, rope, offset, m.cfg)
 		}
@@ -378,9 +410,10 @@ func (m *Model) forwardChunk(ctx context.Context, inputs *mlx.Array, inputIDsCPU
 			lc.offset += L
 		}
 
-		// Commit layer groups to keep Metal command buffer peak memory low.
+		// Commit layer groups to keep Metal command buffer peak memory low during large
+		// prefills, and overlap host build with GPU execution via AsyncEval during decode/verify.
 		if (i+1)%layerEvalChunk == 0 && i+1 < len(m.layers) {
-			if isPrefill {
+			if isLargePrefill {
 				evalBuf = evalBuf[:0]
 				evalBuf = append(evalBuf, hidden)
 				startLayer := i + 1 - layerEvalChunk
@@ -398,10 +431,11 @@ func (m *Model) forwardChunk(ctx context.Context, inputs *mlx.Array, inputIDsCPU
 		}
 	}
 
+	multiHidden := hidden
 	if !computeLogits {
 		// Materialize final hidden & trailing layer cache states before next prefill chunk.
 		evalBuf = evalBuf[:0]
-		evalBuf = append(evalBuf, hidden)
+		evalBuf = append(evalBuf, multiHidden)
 		remStart := (len(m.layers) / layerEvalChunk) * layerEvalChunk
 		for j := remStart; j < len(m.layers); j++ {
 			if layerCaches != nil && layerCaches[j] != nil {
@@ -411,15 +445,16 @@ func (m *Model) forwardChunk(ctx context.Context, inputs *mlx.Array, inputIDsCPU
 		if err := mlx.Eval(evalBuf...); err != nil {
 			panic(fmt.Errorf("qwen4moe: prefill chunk eval: %w", err))
 		}
-		return nil
+		return nil, multiHidden
 	}
 
-	// Only project the final token's hidden state through LMHead during prefill:
-	// avoids allocating a [B, L, 248320] logits tensor when decode only samples -1.
-	if L > 1 {
-		hs := hidden.Shape()
-		hidden = mlx.Slice(hidden, []int{0, L - 1, 0}, []int{B, L, hs[2]}, []int{1, 1, 1})
+	// Only project the final token's hidden state through LMHead during normal prefill;
+	// VerifySpec sets allLogits=true to verify all K+1 tokens in one call.
+	lmIn := multiHidden
+	if L > 1 && !allLogits {
+		hs := multiHidden.Shape()
+		lmIn = mlx.Slice(multiHidden, []int{0, L - 1, 0}, []int{B, L, hs[2]}, []int{1, 1, 1})
 	}
-	finalHidden := m.outputMix.Reduce(ctx, hidden, m.cfg)
-	return m.lmHead.Forward(finalHidden)
+	finalHidden := m.outputMix.Reduce(ctx, lmIn, m.cfg)
+	return m.lmHead.Forward(finalHidden), multiHidden
 }

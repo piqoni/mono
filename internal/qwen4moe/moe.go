@@ -9,10 +9,12 @@ import (
 )
 
 var (
-	moeCompileOnce  sync.Once
-	moeCombineComp  *mlxcompile.Compiled
-	moeRouterMu     sync.Mutex
-	moeRouterByTopK = make(map[int]*mlxcompile.Compiled)
+	moeCompileOnce      sync.Once
+	moeCombineComp      *mlxcompile.Compiled
+	moeSwiGLUScaledComp *mlxcompile.Compiled
+	moeSwiGLURawComp    *mlxcompile.Compiled
+	moeRouterMu         sync.Mutex
+	moeRouterByTopK     = make(map[int]*mlxcompile.Compiled)
 )
 
 func getCompiledMoECombine() *mlxcompile.Compiled {
@@ -23,6 +25,21 @@ func getCompiledMoECombine() *mlxcompile.Compiled {
 			gatedShared := mlx.Multiply(shared, mlx.Sigmoid(sharedGate))
 			return []*mlx.Array{mlx.Add(out, gatedShared)}, nil
 		}, mlxcompile.WithShapeless(true))
+
+		// Shape-specialized decode fused SwiGLU + split + optional per-expert globalScale.
+		moeSwiGLUScaledComp = mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
+			gateUp, gs := in[0], in[1]
+			scaled := mlx.Multiply(gateUp, gs)
+			parts := mlx.Split(scaled, 2, -1)
+			gate, up := parts[0], parts[1]
+			return []*mlx.Array{mlx.Multiply(mlx.Multiply(gate, mlx.Sigmoid(gate)), up)}, nil
+		}, mlxcompile.WithShapeless(false))
+
+		moeSwiGLURawComp = mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
+			parts := mlx.Split(in[0], 2, -1)
+			gate, up := parts[0], parts[1]
+			return []*mlx.Array{mlx.Multiply(mlx.Multiply(gate, mlx.Sigmoid(gate)), up)}, nil
+		}, mlxcompile.WithShapeless(false))
 	})
 	return moeCombineComp
 }
@@ -163,26 +180,69 @@ func (m *sparseMoE) Forward(ctx context.Context, x *mlx.Array, cfg *Config) *mlx
 		idxFlat = mlx.Reshape(mlx.TakeAxis(all, order, 0), nTok*topK, 1)
 	}
 
-	gateUp := m.gateUp.Forward(xFlat, idxFlat, doSort)
-	gs := gateUp.Shape()
-	mid := gs[len(gs)-1] / 2
-	gate := mlx.Slice(gateUp, []int{0, 0, 0, 0}, []int{gs[0], gs[1], gs[2], mid}, []int{1, 1, 1, 1})
-	up := mlx.Slice(gateUp, []int{0, 0, 0, mid}, []int{gs[0], gs[1], gs[2], gs[3]}, []int{1, 1, 1, 1})
-	act := swiGLU(gate, up)
-	down := m.down.Forward(act, idxFlat, doSort)
-	if doSort {
-		unsorted := mlx.TakeAxis(mlx.SqueezeAxis(mlx.SqueezeAxis(down, 2), 1), inverse, 0)
-		down = mlx.Reshape(unsorted, nTok, topK, hidden)
+	gateUpRaw := m.gateUp.ForwardRaw(xFlat, idxFlat, doSort)
+	var act *mlx.Array
+	if m.gateUp.globalScale != nil {
+		gs := m.gateUp.globalScale
+		if m.gateUp.globalScalePerExp {
+			is := idxFlat.Shape()
+			gs = mlx.Reshape(mlx.TakeAxis(gs, idxFlat, 0), is[0], is[1], 1, 1)
+		}
+		if gs.Dtype() != gateUpRaw.Dtype() {
+			gs = mlx.Astype(gs, gateUpRaw.Dtype())
+		}
+		if !doSort && L <= 8 {
+			getCompiledMoECombine()
+			if res, err := moeSwiGLUScaledComp.Compute(ctx, gateUpRaw, gs); err == nil && len(res) == 1 {
+				act = res[0]
+			}
+		}
+		if act == nil {
+			scaled := mlx.Multiply(gateUpRaw, gs)
+			parts := mlx.Split(scaled, 2, -1)
+			act = swiGLU(parts[0], parts[1])
+		}
 	} else {
-		down = mlx.SqueezeAxis(down, 2)
+		if !doSort && L <= 8 {
+			getCompiledMoECombine()
+			if res, err := moeSwiGLURawComp.Compute(ctx, gateUpRaw); err == nil && len(res) == 1 {
+				act = res[0]
+			}
+		}
+		if act == nil {
+			parts := mlx.Split(gateUpRaw, 2, -1)
+			act = swiGLU(parts[0], parts[1])
+		}
 	}
-	diff := mlx.Reshape(down, B, L, topK, hidden)
+
+	// Fold down.globalScale into the tiny [B, L, topK] router scores instead of
+	// multiplying the full [B, L, topK, hiddenSize] expert outputs!
+	downRaw := m.down.ForwardRaw(act, idxFlat, doSort)
+	if doSort {
+		unsorted := mlx.TakeAxis(mlx.SqueezeAxis(mlx.SqueezeAxis(downRaw, 2), 1), inverse, 0)
+		downRaw = mlx.Reshape(unsorted, nTok, topK, hidden)
+	} else {
+		downRaw = mlx.SqueezeAxis(downRaw, 2)
+	}
+	diff := mlx.Reshape(downRaw, B, L, topK, hidden)
+
+	effScores := scores
+	if m.down.globalScale != nil {
+		dgs := m.down.globalScale
+		if m.down.globalScalePerExp {
+			dgs = mlx.TakeAxis(dgs, indices, 0)
+		}
+		if dgs.Dtype() != effScores.Dtype() {
+			dgs = mlx.Astype(dgs, effScores.Dtype())
+		}
+		effScores = mlx.Multiply(effScores, dgs)
+	}
 
 	shared := m.shared.Forward(x)
 	sharedGate := m.sharedGate.Forward(x)
-	if res, err := getCompiledMoECombine().Compute(ctx, diff, scores, shared, sharedGate); err == nil && len(res) == 1 {
+	if res, err := getCompiledMoECombine().Compute(ctx, diff, effScores, shared, sharedGate); err == nil && len(res) == 1 {
 		return res[0]
 	}
-	out := mlx.SumAxis(mlx.Multiply(diff, mlx.ExpandDims(scores, -1)), 2, false)
+	out := mlx.SumAxis(mlx.Multiply(diff, mlx.ExpandDims(effScores, -1)), 2, false)
 	return mlx.Add(out, mlx.Multiply(shared, mlx.Sigmoid(sharedGate)))
 }

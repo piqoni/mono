@@ -39,14 +39,16 @@ type Options struct {
 type Engine struct {
 	mu sync.Mutex
 
-	resolved       *ollamastore.ResolvedModel
-	model          models.LanguageModel
-	tokenizer      mlxlm.Tokenizer
-	cache          *models.MultiLayerCache
-	cachedTokens   []int32
-	defaultMaxTok  int
-	compilePrefill bool
-	compileDecode  bool
+	resolved          *ollamastore.ResolvedModel
+	model             models.LanguageModel
+	tokenizer         mlxlm.Tokenizer
+	cache             *models.MultiLayerCache
+	mtpCache          models.Cache
+	mtpFrontierHidden *mlx.Array
+	cachedTokens      []int32
+	defaultMaxTok     int
+	compilePrefill    bool
+	compileDecode     bool
 }
 
 // Open resolves the model strictly from local disk (direct path or ~/.ollama/models)
@@ -96,11 +98,17 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		maxTok = defaultMLXMaxTokens
 	}
 
+	var mtpCache models.Cache
+	if sm, ok := any(lm).(speculativeMTPModel); ok && sm.HasMTP() {
+		mtpCache = sm.NewMTPCache()
+	}
+
 	return &Engine{
 		resolved:       resolved,
 		model:          lm,
 		tokenizer:      tok,
 		cache:          models.NewModelCache(lm),
+		mtpCache:       mtpCache,
 		defaultMaxTok:  maxTok,
 		compilePrefill: opts.CompilePrefill,
 		compileDecode:  opts.CompileDecode,
@@ -121,6 +129,10 @@ func (e *Engine) ResetCache() {
 	if e.cache != nil {
 		e.cache.Reset()
 	}
+	if e.mtpCache != nil {
+		e.mtpCache.Reset()
+	}
+	e.mtpFrontierHidden = nil
 	e.cachedTokens = nil
 }
 
@@ -132,6 +144,11 @@ func (e *Engine) Close() error {
 		_ = e.cache.Close()
 		e.cache = nil
 	}
+	if e.mtpCache != nil {
+		_ = e.mtpCache.Close()
+		e.mtpCache = nil
+	}
+	e.mtpFrontierHidden = nil
 	if closer, ok := any(e.model).(io.Closer); ok {
 		_ = closer.Close()
 	}
@@ -174,17 +191,16 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 			e.cachedTokens = e.cachedTokens[:lcp]
 		} else {
 			e.cache.Reset()
+			if e.mtpCache != nil {
+				e.mtpCache.Reset()
+			}
+			e.mtpFrontierHidden = nil
 			e.cachedTokens = nil
 			lcp = 0
 		}
 	}
 
 	deltaTokens := tokens[lcp:]
-	inputArr, err := mlx.FromSlice(deltaTokens, []int{1, len(deltaTokens)}, mlx.Int32)
-	if err != nil {
-		return nil, fmt.Errorf("create input tensor: %w", err)
-	}
-	defer inputArr.Free()
 
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
@@ -224,16 +240,6 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 		}
 	}
 
-	runCtx := offload.AttachContext(ctx, offload.DecodePlaneRuntime())
-	forward := models.ForwardFunc(runCtx, e.model)
-
-	it, err := decode.NewTokenIterator(runCtx, forward, inputArr, e.cache, decodeOpts)
-	if err != nil {
-		e.cache.Reset()
-		e.cachedTokens = nil
-		return nil, fmt.Errorf("start token iterator: %w", err)
-	}
-
 	var modelPath string
 	if pat, ok := e.tokenizer.(mlxlm.PathAwareTokenizer); ok {
 		modelPath = pat.ModelPath()
@@ -259,56 +265,118 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 	)
 
 	eosTokens := decodeOpts.EOSTokens
-
-	for tokID, genErr := range it.Tokens() {
-		if genErr != nil {
-			e.cache.Reset()
-			e.cachedTokens = nil
-			return nil, fmt.Errorf("mlx decode: %w", genErr)
-		}
-		genTokens = append(genTokens, tokID)
+	emitToken := func(tokID int32) {
 		chunk, _ := detok.Append(tokID)
-
-		if chunk != "" {
-			for _, seg := range thinkSplitter.Split(chunk) {
-				if seg.Type == decode.ContentTypeThinking {
-					thinkingBuf.WriteString(seg.Text)
-					if cb.OnThinking != nil {
-						cb.OnThinking(seg.Text)
+		if chunk == "" {
+			return
+		}
+		for _, seg := range thinkSplitter.Split(chunk) {
+			if seg.Type == decode.ContentTypeThinking {
+				thinkingBuf.WriteString(seg.Text)
+				if cb.OnThinking != nil {
+					cb.OnThinking(seg.Text)
+				}
+			} else {
+				rawNonThink.WriteString(seg.Text)
+				if toolStream != nil {
+					_, outText := toolStream.Feed(seg.Text)
+					if outText != "" {
+						contentBuf.WriteString(outText)
+						if cb.OnContent != nil {
+							cb.OnContent(outText)
+						}
 					}
 				} else {
-					rawNonThink.WriteString(seg.Text)
-					if toolStream != nil {
-						_, outText := toolStream.Feed(seg.Text)
-						if outText != "" {
-							contentBuf.WriteString(outText)
-							if cb.OnContent != nil {
-								cb.OnContent(outText)
-							}
-						}
-					} else {
-						contentBuf.WriteString(seg.Text)
-						if cb.OnContent != nil {
-							cb.OnContent(seg.Text)
-						}
+					contentBuf.WriteString(seg.Text)
+					if cb.OnContent != nil {
+						cb.OnContent(seg.Text)
 					}
 				}
 			}
 		}
+	}
 
-		if isEOSToken(tokID, eosTokens) {
-			finishReason = "stop"
-			break
+	// Fast path: native 1-layer MTP speculative decoding when supported by the loaded model.
+	useMTP := false
+	var sm speculativeMTPModel
+	if cand, ok := any(e.model).(speculativeMTPModel); ok && cand.HasMTP() && e.mtpCache != nil {
+		// Verify MTP cache alignment with prefix offset.
+		if lcp == 0 || (e.mtpCache.Offset() == lcp-1 && e.mtpFrontierHidden != nil) {
+			sm = cand
+			useMTP = true
 		}
-		if len(genTokens) >= maxTokens {
-			finishReason = "length"
-			break
+	}
+
+	if useMTP {
+		var specErr error
+		genTokens, finishReason, specErr = e.runSpeculativeDecode(
+			ctx, sm, deltaTokens,
+			specDecodeParams{
+				temp:      decodeOpts.Temperature,
+				topP:      decodeOpts.TopP,
+				topK:      decodeOpts.TopK,
+				maxTokens: maxTokens,
+				eosTokens: eosTokens,
+			},
+			func(tokID int32) bool {
+				emitToken(tokID)
+				return false
+			},
+		)
+		if specErr != nil {
+			e.cache.Reset()
+			e.mtpCache.Reset()
+			e.mtpFrontierHidden = nil
+			e.cachedTokens = nil
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("mlx speculative decode: %w", specErr)
+		}
+	} else {
+		inputArr, err := mlx.FromSlice(deltaTokens, []int{1, len(deltaTokens)}, mlx.Int32)
+		if err != nil {
+			return nil, fmt.Errorf("create input tensor: %w", err)
+		}
+		defer inputArr.Free()
+
+		runCtx := offload.AttachContext(ctx, offload.DecodePlaneRuntime())
+		forward := models.ForwardFunc(runCtx, e.model)
+
+		it, err := decode.NewTokenIterator(runCtx, forward, inputArr, e.cache, decodeOpts)
+		if err != nil {
+			e.cache.Reset()
+			e.cachedTokens = nil
+			return nil, fmt.Errorf("start token iterator: %w", err)
+		}
+
+		for tokID, genErr := range it.Tokens() {
+			if genErr != nil {
+				e.cache.Reset()
+				e.cachedTokens = nil
+				return nil, fmt.Errorf("mlx decode: %w", genErr)
+			}
+			genTokens = append(genTokens, tokID)
+			emitToken(tokID)
+
+			if isEOSToken(tokID, eosTokens) {
+				finishReason = "stop"
+				break
+			}
+			if len(genTokens) >= maxTokens {
+				finishReason = "length"
+				break
+			}
 		}
 	}
 
 	if ctx.Err() != nil {
 		// Interrupted mid-generation: reset cache to guarantee clean state on next turn.
 		e.cache.Reset()
+		if e.mtpCache != nil {
+			e.mtpCache.Reset()
+		}
+		e.mtpFrontierHidden = nil
 		e.cachedTokens = nil
 		return nil, ctx.Err()
 	}
