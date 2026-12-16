@@ -305,9 +305,13 @@ inline T gdn_logaddexp(T x, T y) {
   constexpr T inf = metal::numeric_limits<T>::infinity();
   T maxval = metal::max(x, y);
   T minval = metal::min(x, y);
-  return (minval == -inf || maxval == inf)
-      ? maxval
-      : (maxval + static_cast<T>(metal::log1p(metal::exp(static_cast<float>(minval - maxval)))));
+  if (minval == -inf || maxval == inf) {
+    return maxval;
+  }
+  float e = metal::exp(static_cast<float>(minval - maxval));
+  float u = 1.0f + e;
+  float lp = (u == 1.0f) ? e : (e * metal::log(u) / (u - 1.0f));
+  return maxval + static_cast<T>(lp);
 }
 `
 		const source = `

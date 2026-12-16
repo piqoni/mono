@@ -243,6 +243,7 @@ func (m *Model) materializeDerivedWeights() error {
 		if l.MoE != nil {
 			addLinear(l.MoE.gate)
 			addLinear(l.MoE.sharedGate)
+			add(l.MoE.topKIdx)
 			if l.MoE.gateUp != nil {
 				add(l.MoE.gateUp.weight)
 				add(l.MoE.gateUp.globalScale)

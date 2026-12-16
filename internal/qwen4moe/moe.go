@@ -34,12 +34,10 @@ func getCompiledMoERouter(topK int) *mlxcompile.Compiled {
 		return c
 	}
 	c := mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
-		logits := in[0]
-		s := logits.Shape()
-		B, L := s[0], s[1]
+		logits, topKIdx := in[0], in[1]
 		probs := mlx.SoftmaxAxis(logits, -1, true)
 		part := mlx.ArgpartitionAxis(mlx.Negative(probs), int32(topK-1), -1)
-		indices := mlx.Slice(part, []int{0, 0, 0}, []int{B, L, topK}, []int{1, 1, 1})
+		indices := mlx.TakeAxis(part, topKIdx, -1)
 		scores := mlx.TakeAlongAxis(probs, indices, -1)
 		scores = mlx.Divide(scores, mlx.SumAxis(scores, -1, true))
 		return []*mlx.Array{indices, scores}, nil
@@ -73,6 +71,7 @@ type sparseMoE struct {
 	down       *expertProjection
 	sharedGate *linearLayer
 	shared     *denseMLP
+	topKIdx    *mlx.Array // [0..topK-1] int32 for shapeless compiled router
 }
 
 func loadSparseMoE(cfg *Config, tensors map[string]*mlx.Array, prefix string) (*sparseMoE, error) {
@@ -120,6 +119,7 @@ func loadSparseMoE(cfg *Config, tensors map[string]*mlx.Array, prefix string) (*
 		down:       down,
 		sharedGate: sharedGate,
 		shared:     shared,
+		topKIdx:    mlx.Arange(0, float64(cfg.NumExpertsPerTok), 1, mlx.Int32),
 	}, nil
 }
 
@@ -131,7 +131,7 @@ func (m *sparseMoE) Forward(ctx context.Context, x *mlx.Array, cfg *Config) *mlx
 
 	routerLogits := m.gate.Forward(x)
 	var indices, scores *mlx.Array
-	if res, err := getCompiledMoERouter(topK).Compute(ctx, routerLogits); err == nil && len(res) == 2 {
+	if res, err := getCompiledMoERouter(topK).Compute(ctx, routerLogits, m.topKIdx); err == nil && len(res) == 2 {
 		indices, scores = res[0], res[1]
 	} else {
 		probs := mlx.SoftmaxAxis(routerLogits, -1, true)
