@@ -28,7 +28,7 @@ import (
 	"mono/internal/ui"
 )
 
-const version = "0.1.0-mlx"
+const version = "0.1.0-ollama-mlx"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -88,7 +88,7 @@ func run(args []string) error {
 	fs.StringVar(&sessionsDir, "sessions-dir", "", "Directory for session transcripts (default ~/.mono/sessions)")
 
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "mono %s — minimal air-gapped in-process Go MLX agent harness (FreeHand-style)\n\n", version)
+		fmt.Fprintf(os.Stderr, "mono %s — minimal air-gapped in-process Ollama Go MLX agent harness (FreeHand-style)\n\n", version)
 		fmt.Fprintf(os.Stderr, "Usage:\n  mono [flags] [prompt]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
@@ -179,7 +179,7 @@ func run(args []string) error {
 	if printConfig {
 		out := map[string]any{
 			"loaded_from": loadedFrom,
-			"backend":     "go-mlx (in-process, offline)",
+			"backend":     "ollama-go-mlx (in-process, offline)",
 			"settings":    cfg,
 		}
 		enc := json.NewEncoder(os.Stdout)
@@ -237,21 +237,19 @@ func run(args []string) error {
 	stdinReader := bufio.NewReader(os.Stdin)
 	term := ui.NewTerminal(os.Stdout, os.Stderr, stdinReader, cfg.ThinkingEnabled())
 
-	term.PrintInfo("loading local model %s via Go MLX (offline)...", cfg.Model)
+	term.PrintInfo("loading local model %s via Ollama Go MLX (in-process, offline)...", cfg.Model)
 	loadStart := time.Now()
 	engine, err := mlxengine.Open(context.Background(), mlxengine.Options{
 		Model:           cfg.Model,
 		OllamaModelsDir: cfg.OllamaModelsDir,
-		CacheDir:        cfg.ModelCacheDir,
 		DefaultMaxTok:   cfg.MaxTokens,
-		CompilePrefill:  cfg.PrefillCompileEnabled(),
-		CompileDecode:   cfg.DecodeCompileEnabled(),
 	})
 	if err != nil {
 		return err
 	}
 	defer engine.Close()
-	term.PrintInfo("loaded %s (%s) in %s", engine.Resolved().Ref, engine.Resolved().Format, time.Since(loadStart).Round(10*time.Millisecond))
+	meta := engine.Meta()
+	term.PrintInfo("loaded %s (%s, renderer=%s, ctx=%d) in %s", meta.Ref, meta.Format, meta.Renderer, meta.ContextLength, time.Since(loadStart).Round(10*time.Millisecond))
 
 	runner := &shell.Runner{
 		Shell:          cfg.Shell,
@@ -292,9 +290,11 @@ func runREPL(ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal, r
 	if effortLabel == "" {
 		effortLabel = "default"
 	}
-	resolved := (*enginePtr).Resolved()
-	term.PrintInfo("mono %s | backend: go-mlx (offline) | model: %s (%s) | effort: %s", version, ag.Config.Model, resolved.Format, effortLabel)
-	term.PrintInfo("weights: %s", resolved.Path)
+	meta := (*enginePtr).Meta()
+	term.PrintInfo("mono %s | backend: ollama-go-mlx (offline) | model: %s (%s) | effort: %s", version, ag.Config.Model, meta.Format, effortLabel)
+	if meta.LibraryPath != "" {
+		term.PrintInfo("mlx lib: %s", meta.LibraryPath)
+	}
 	if loadedFrom != "" {
 		term.PrintInfo("settings: %s", loadedFrom)
 	}
@@ -432,10 +432,13 @@ func handleSlashCommand(input string, ag *agent.Agent, enginePtr **mlxengine.Eng
 		if effort == "" {
 			effort = "default"
 		}
-		resolved := (*enginePtr).Resolved()
-		term.PrintInfo("backend:    go-mlx (in-process, offline)")
-		term.PrintInfo("model:      %s (%s)", ag.Config.Model, resolved.Format)
-		term.PrintInfo("weights:    %s", resolved.Path)
+		meta := (*enginePtr).Meta()
+		term.PrintInfo("backend:    ollama-go-mlx (in-process, offline)")
+		term.PrintInfo("model:      %s (%s, family=%s)", ag.Config.Model, meta.Format, meta.Family)
+		term.PrintInfo("renderer:   %s | parser: %s | ctx: %d", meta.Renderer, meta.Parser, meta.ContextLength)
+		if meta.LibraryPath != "" {
+			term.PrintInfo("mlx lib:    %s", meta.LibraryPath)
+		}
 		term.PrintInfo("effort:     %s", effort)
 		term.PrintInfo("session:    %s", ag.Store.SessionID)
 		term.PrintInfo("transcript: %s (%d messages)", ag.Store.Path, len(ag.Messages))
@@ -474,7 +477,7 @@ func handleSlashCommand(input string, ag *agent.Agent, enginePtr **mlxengine.Eng
 		return false, true
 	case "/model":
 		if arg == "" {
-			term.PrintInfo("model: %s (%s)", ag.Config.Model, (*enginePtr).Resolved().Path)
+			term.PrintInfo("model: %s (%s)", ag.Config.Model, (*enginePtr).Meta().Format)
 			return false, true
 		}
 		term.PrintInfo("loading local model %s...", arg)
@@ -482,10 +485,7 @@ func handleSlashCommand(input string, ag *agent.Agent, enginePtr **mlxengine.Eng
 		nextEngine, err := mlxengine.Open(context.Background(), mlxengine.Options{
 			Model:           arg,
 			OllamaModelsDir: ag.Config.OllamaModelsDir,
-			CacheDir:        ag.Config.ModelCacheDir,
 			DefaultMaxTok:   ag.Config.MaxTokens,
-			CompilePrefill:  ag.Config.PrefillCompileEnabled(),
-			CompileDecode:   ag.Config.DecodeCompileEnabled(),
 		})
 		if err != nil {
 			term.PrintError("failed loading %s: %v", arg, err)
@@ -495,7 +495,8 @@ func handleSlashCommand(input string, ag *agent.Agent, enginePtr **mlxengine.Eng
 		*enginePtr = nextEngine
 		ag.Client = nextEngine
 		ag.Config.Model = arg
-		term.PrintInfo("loaded %s (%s) in %s", nextEngine.Resolved().Ref, nextEngine.Resolved().Format, time.Since(start).Round(10*time.Millisecond))
+		meta := nextEngine.Meta()
+		term.PrintInfo("loaded %s (%s, renderer=%s) in %s", meta.Ref, meta.Format, meta.Renderer, time.Since(start).Round(10*time.Millisecond))
 		return false, true
 	case "/thinking":
 		if arg == "" {

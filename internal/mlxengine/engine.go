@@ -1,76 +1,122 @@
 package mlxengine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
-	"github.com/tmc/mlx-go-lm/mlxlm"
-	"github.com/tmc/mlx-go-lm/mlxlm/llm/decode"
-	"github.com/tmc/mlx-go-lm/mlxlm/llm/models"
-	"github.com/tmc/mlx-go-lm/mlxlm/llm/offload"
-	"github.com/tmc/mlx-go-lm/mlxlm/toolgrammar"
-	"github.com/tmc/mlx-go/mlx"
+	ollamaapi "github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlx/mlxthread"
+	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/model"
+	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
+	"github.com/ollama/ollama/mlxrunner/sample"
+	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/model/parsers"
+	"github.com/ollama/ollama/model/renderers"
+	ollamatemplate "github.com/ollama/ollama/template"
+	modeltypes "github.com/ollama/ollama/types/model"
 
 	"mono/internal/api"
 	"mono/internal/ollamastore"
 )
 
-const defaultMLXMaxTokens = 8192
+const (
+	defaultMLXMaxTokens = 8192
+	prefillChunkSize    = 2048
+)
 
-// Options configures loading an in-process MLX model from local disk.
+// Options configures loading an in-process Ollama Go MLX model from local disk.
 type Options struct {
 	Model           string
 	OllamaModelsDir string
-	CacheDir        string
 	DefaultMaxTok   int
-	CompilePrefill  bool
-	CompileDecode   bool
 }
 
-// Engine executes local MLX inference directly inside the mono binary (no HTTP daemon).
+// ModelMeta describes the loaded local model from ~/.ollama/models.
+type ModelMeta struct {
+	Ref           string
+	Format        string
+	Family        string
+	Renderer      string
+	Parser        string
+	ContextLength int
+	LibraryPath   string
+	ManifestPath  string
+}
+
+// Engine executes Ollama's native Go MLX inference directly inside the mono binary
+// (no HTTP server, no listening sockets, no ollama serve daemon).
 // It implements agent.CompletionClient.
 type Engine struct {
 	mu sync.Mutex
 
-	resolved       *ollamastore.ResolvedModel
-	model          models.LanguageModel
-	tokenizer      mlxlm.Tokenizer
-	cache          *models.MultiLayerCache
-	cachedTokens   []int32
-	defaultMaxTok  int
-	compilePrefill bool
-	compileDecode  bool
+	meta          ModelMeta
+	worker        *mlxthread.Thread
+	model         model.Model
+	weights       *mlx.Scope
+	tok           *tokenizer.Tokenizer
+	sampler       *sample.Sampler
+	caches        []cache.Cache
+	cachedTokens  []int32
+	rendererName  string
+	parserName    string
+	tmpl          *ollamatemplate.Template
+	params        map[string]any
+	genDefaults   modeltypes.GenerationDefaults
+	stopStrings   []string
+	defaultMaxTok int
+	seqCounter    int
 }
 
-// Open resolves the model strictly from local disk (direct path or ~/.ollama/models)
-// and loads weights directly into Apple Silicon unified memory via mlx-go-lm.
+// Open loads a downloaded Ollama model directly from $OLLAMA_MODELS / ~/.ollama/models
+// into Apple Silicon GPU memory via Ollama's native Go MLX packages.
 func Open(ctx context.Context, opts Options) (*Engine, error) {
-	if !mlx.Available() {
-		return nil, fmt.Errorf(
-			"MLX native libraries not found (%v)\n"+
-				"Place libmlx.dylib, libmlxc.dylib, libmlxcext.dylib, and mlx.metallib in one of:\n"+
-				"  - <dir-of-mono>/libs/\n"+
-				"  - ~/.mono/libs/\n"+
-				"  - $MLX_LIB_PATH\n"+
-				"  - ~/.cache/mlx-go/libs/v0.32.2-rev2/darwin-arm64/\n"+
-				"(Online auto-download is disabled by default for air-gapped safety; set MLX_NO_DOWNLOAD=0 to allow it.)",
-			mlx.LoadError(),
-		)
+	if opts.OllamaModelsDir != "" {
+		_ = os.Setenv("OLLAMA_MODELS", opts.OllamaModelsDir)
 	}
 
-	resolved, err := ollamastore.Resolve(opts.Model, opts.OllamaModelsDir, opts.CacheDir)
+	worker, err := mlxthread.Start("mono-mlx", func() error {
+		if err := mlx.CheckInit(); err != nil {
+			exeDir := "."
+			if exe, e := os.Executable(); e == nil {
+				exeDir = filepath.Dir(exe)
+			}
+			return fmt.Errorf(
+				"Ollama MLX native library not found (%w)\n"+
+					"Ollama's Go MLX engine looks for libmlxc.dylib + libmlx.dylib + mlx.metallib (or mlx_metal_v* subdirs) in:\n"+
+					"  - %s/lib/ollama\n"+
+					"  - %s/../lib/ollama\n"+
+					"  - %s\n"+
+					"On macOS with Ollama installed, you can symlink them once without running ollama serve:\n"+
+					"  mkdir -p %s/lib && ln -s /Applications/Ollama.app/Contents/Resources %s/lib/ollama",
+				err, exeDir, exeDir, exeDir, exeDir, exeDir,
+			)
+		}
+		if mlx.GPUIsAvailable() {
+			if mlx.CUDAIsAvailable() {
+				if err := mlx.CheckCUDADeviceSupport(); err != nil {
+					return fmt.Errorf("MLX CUDA initialization failed: %w", err)
+				}
+			}
+			mlx.SetDefaultDeviceGPU()
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	lm, tok, err := mlxlm.Load(ctx, resolved.Path)
-	if err != nil {
-		return nil, fmt.Errorf("mlx load %s (%s): %w", resolved.Ref, resolved.Path, err)
 	}
 
 	maxTok := opts.DefaultMaxTok
@@ -78,504 +124,841 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		maxTok = defaultMLXMaxTokens
 	}
 
-	return &Engine{
-		resolved:       resolved,
-		model:          lm,
-		tokenizer:      tok,
-		cache:          models.NewModelCache(lm),
-		defaultMaxTok:  maxTok,
-		compilePrefill: opts.CompilePrefill,
-		compileDecode:  opts.CompileDecode,
-	}, nil
-}
-
-// Resolved returns metadata about the locally loaded model files.
-func (e *Engine) Resolved() *ollamastore.ResolvedModel {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.resolved
-}
-
-// ResetCache clears the persistent KV/state cache (e.g. when starting /new session).
-func (e *Engine) ResetCache() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.cache != nil {
-		e.cache.Reset()
+	e := &Engine{
+		worker:        worker,
+		defaultMaxTok: maxTok,
 	}
-	e.cachedTokens = nil
+
+	if err := worker.Do(ctx, func() error {
+		return e.loadModelOnThread(opts.Model)
+	}); err != nil {
+		worker.Stop(context.Background(), func() {
+			mlx.ClearStreams()
+			mlx.ClearCache()
+		})
+		return nil, err
+	}
+
+	return e, nil
 }
 
-// Close frees MLX caches and releases GPU memory.
-func (e *Engine) Close() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.cache != nil {
-		_ = e.cache.Close()
-		e.cache = nil
+func (e *Engine) loadModelOnThread(modelName string) error {
+	var loadErr error
+	var loadedModel model.Model
+	var loadedRoot *model.Root
+
+	weights := mlx.ScopedArrays(func() []*mlx.Array {
+		root, err := model.Open(modelName)
+		if err != nil {
+			loadErr = fmt.Errorf("open Ollama model %q: %w", modelName, err)
+			return nil
+		}
+		loadedRoot = root
+
+		m, err := model.New(root)
+		if err != nil {
+			loadErr = fmt.Errorf("create MLX model %q: %w", modelName, err)
+			return nil
+		}
+		defer func() {
+			if loadErr != nil {
+				if closer, ok := m.(interface{ Close() error }); ok {
+					_ = closer.Close()
+				}
+			}
+		}()
+
+		var skipped []string
+		if s, ok := m.(model.SkippedTensorsModel); ok {
+			skipped = s.SkippedTensorNames()
+		}
+
+		tensors, err := loadTensorsFromManifest(root, skipped)
+		if err != nil {
+			loadErr = fmt.Errorf("load tensors for %q: %w", modelName, err)
+			return nil
+		}
+
+		if mlx.MetalIsAvailable() {
+			mlx.Eval(slices.Collect(maps.Values(tensors))...)
+		}
+
+		if err := m.LoadWeights(tensors); err != nil {
+			loadErr = fmt.Errorf("assign weights for %q: %w", modelName, err)
+			return nil
+		}
+
+		w := mlx.Collect(m)
+		loadedModel = m
+		return w
+	})
+	if loadErr != nil {
+		return loadErr
 	}
-	e.cachedTokens = nil
-	mlx.FlushFreeQueue()
+
+	mlx.Eval(weights...)
 	mlx.ClearCache()
+
+	e.weights = mlx.NewScope()
+	e.weights.Attach(weights...)
+	e.model = loadedModel
+	e.tok = loadedModel.Tokenizer()
+	if e.tok == nil {
+		return fmt.Errorf("model %q has no text tokenizer", modelName)
+	}
+
+	configureWiredMemory()
+	mlx.EnableCompile()
+
+	ctxLen := loadedModel.MaxContextLength()
+	if ctxLen <= 0 {
+		ctxLen = 32768
+	}
+	e.sampler = sample.New(ctxLen)
+	e.caches = loadedModel.NewCaches()
+
+	// Extract manifest metadata: ConfigV2 (renderer/parser/defaults), params, and template.
+	var cfgV2 modeltypes.ConfigV2
+	if parsed, ok := loadedRoot.Manifest.ParsedConfig(); ok {
+		cfgV2 = parsed
+	}
+	e.rendererName = cfgV2.Renderer
+	e.parserName = cfgV2.Parser
+	e.genDefaults = cfgV2.GenerationDefaults
+
+	e.params, e.stopStrings, e.tmpl = readManifestAuxLayers(loadedRoot.Manifest)
+
+	// Infer qwen4 renderer/parser if model family is qwen4 and config didn't specify explicitly.
+	if e.rendererName == "" && strings.Contains(strings.ToLower(cfgV2.ModelFamily), "qwen4") {
+		e.rendererName = "qwen4"
+	}
+	if e.parserName == "" && e.rendererName != "" && parsers.ParserForName(e.rendererName) != nil {
+		e.parserName = e.rendererName
+	}
+
+	libPath, _ := mlx.LoadedLibraryPath()
+	format := cfgV2.ModelFormat
+	if format == "" {
+		format = "safetensors"
+	}
+	if cfgV2.FileType != "" {
+		format = format + "/" + cfgV2.FileType
+	}
+
+	e.meta = ModelMeta{
+		Ref:           modelName,
+		Format:        format,
+		Family:        cfgV2.ModelFamily,
+		Renderer:      e.rendererName,
+		Parser:        e.parserName,
+		ContextLength: ctxLen,
+		LibraryPath:   libPath,
+	}
+	if parsedRef, err := ollamastore.ParseModelRef(modelName); err == nil {
+		e.meta.ManifestPath = parsedRef.ManifestPath(ollamastore.DefaultModelsDir())
+	}
+
 	return nil
 }
 
-// ChatCompletion runs in-process MLX inference and streams thinking, content, and tool calls.
+// Meta returns metadata about the locally loaded Ollama MLX model.
+func (e *Engine) Meta() ModelMeta {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.meta
+}
+
+// ResetCache frees and recreates the live KV/recurrent caches (e.g. on /new).
+func (e *Engine) ResetCache() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.worker == nil || e.model == nil {
+		return
+	}
+	_ = e.worker.Do(context.Background(), func() error {
+		freeCaches(e.caches)
+		e.caches = e.model.NewCaches()
+		e.cachedTokens = nil
+		mlx.ClearCache()
+		return nil
+	})
+}
+
+// Close releases all MLX tensors, caches, and stops the MLX worker thread cleanly.
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.worker == nil {
+		return nil
+	}
+	_ = e.worker.Do(context.Background(), func() error {
+		freeCaches(e.caches)
+		e.caches = nil
+		e.cachedTokens = nil
+		if e.sampler != nil {
+			e.sampler.Free()
+			e.sampler = nil
+		}
+		if closer, ok := e.model.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+		e.model = nil
+		if e.weights != nil {
+			e.weights.Close()
+			e.weights = nil
+		}
+		return nil
+	})
+	e.worker.Stop(context.Background(), func() {
+		mlx.ClearStreams()
+		mlx.ClearCache()
+	})
+	e.worker = nil
+	return nil
+}
+
+// ChatCompletion renders the conversation with Ollama's native renderer (e.g. qwen4),
+// executes chunked prefill + pipelined MLX GPU decode on the dedicated mlxthread,
+// and streams parsed thinking, content, and tool calls back to the caller.
 func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api.StreamCallbacks) (*api.ChatResponse, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.model == nil || e.tokenizer == nil {
+	if e.worker == nil || e.model == nil || e.tok == nil {
 		return nil, errors.New("mlx engine is closed")
 	}
 
-	tokens, err := renderChatTokens(e.tokenizer, req.Messages, req.Tools, req.ReasoningEffort)
-	if err != nil {
-		return nil, fmt.Errorf("render chat template: %w", err)
+	ollamaMsgs := toOllamaMessages(req.Messages)
+	ollamaTools := toOllamaTools(req.Tools)
+	thinkVal := toOllamaThinkValue(req.ReasoningEffort)
+
+	// Initialize Ollama's native parser (e.g. qwen4 -> Qwen35Parser with closedThinkPrefill).
+	var p parsers.Parser
+	if e.parserName != "" {
+		p = parsers.ParserForName(e.parserName)
 	}
+	if p != nil {
+		ollamaTools = p.Init(ollamaTools, nil, thinkVal)
+	}
+
+	prompt, err := e.renderPrompt(ollamaMsgs, ollamaTools, thinkVal)
+	if err != nil {
+		return nil, fmt.Errorf("render prompt: %w", err)
+	}
+
+	tokens := e.tok.Encode(prompt, e.tok.AddBOS())
 	if len(tokens) == 0 {
 		return nil, errors.New("empty prompt after tokenization")
 	}
-
-	// Compute longest common prefix against cached tokens so normal multi-turn
-	// agent loops only prefill newly appended tokens, while transcript.json edits
-	// safely trim (for pure KV models) or reset (for hybrid/DeltaNet models).
-	lcp := commonPrefixLen(e.cachedTokens, tokens)
-	if lcp == len(tokens) && lcp > 0 {
-		// Need at least 1 token to run forward pass.
-		lcp--
-	}
-
-	if lcp < len(e.cachedTokens) {
-		if lcp > 0 && allLayersTrimmable(e.cache) {
-			e.cache.TrimToOffset(lcp)
-			e.cachedTokens = e.cachedTokens[:lcp]
-		} else {
-			e.cache.Reset()
-			e.cachedTokens = nil
-			lcp = 0
+	if validator, ok := e.model.(model.PromptTokenValidator); ok {
+		for _, tokID := range tokens {
+			if err := validator.ValidatePromptToken(tokID); err != nil {
+				return nil, fmt.Errorf("invalid prompt token: %w", err)
+			}
 		}
 	}
-
-	deltaTokens := tokens[lcp:]
-	inputArr, err := mlx.FromSlice(deltaTokens, []int{1, len(deltaTokens)}, mlx.Int32)
-	if err != nil {
-		return nil, fmt.Errorf("create input tensor: %w", err)
-	}
-	defer inputArr.Free()
 
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = e.defaultMaxTok
 	}
-
-	temp := 0.6
-	if req.Temperature != nil {
-		temp = *req.Temperature
-	} else if e.resolved != nil && e.resolved.Params != nil {
-		if t, ok := asFloat64(e.resolved.Params["temperature"]); ok {
-			temp = t
-		}
-	}
-
-	decodeOpts := decode.DefaultOptions()
-	decodeOpts.Temperature = temp
-	decodeOpts.TopP = 0.95
-	decodeOpts.MaxTokens = maxTokens
-	decodeOpts.EOSTokens = e.tokenizer.EOSTokenIDs()
-	hostRouted := models.RoutesExpertsOnHost(e.model)
-	decodeOpts.CompilePrefill = e.compilePrefill && !hostRouted
-	decodeOpts.DisableIteratorCompile = !e.compileDecode || hostRouted
-
-	if e.resolved != nil && e.resolved.Params != nil {
-		if tp, ok := asFloat64(e.resolved.Params["top_p"]); ok && tp > 0 {
-			decodeOpts.TopP = tp
-		}
-		if tk, ok := asInt(e.resolved.Params["top_k"]); ok && tk > 0 {
-			decodeOpts.TopK = tk
-		}
-		if rp, ok := asFloat64(e.resolved.Params["repeat_penalty"]); ok && rp > 0 {
-			decodeOpts.RepetitionPenalty = rp
-		}
-	}
-
-	runCtx := offload.AttachContext(ctx, offload.DecodePlaneRuntime())
-	forward := models.ForwardFunc(runCtx, e.model)
-
-	it, err := decode.NewTokenIterator(runCtx, forward, inputArr, e.cache, decodeOpts)
-	if err != nil {
-		e.cache.Reset()
-		e.cachedTokens = nil
-		return nil, fmt.Errorf("start token iterator: %w", err)
-	}
-
-	var modelPath string
-	if pat, ok := e.tokenizer.(mlxlm.PathAwareTokenizer); ok {
-		modelPath = pat.ModelPath()
-	} else if e.resolved != nil {
-		modelPath = e.resolved.Path
-	}
-	detok := mlxlm.NewStreamingDetokenizer(e.tokenizer, modelPath)
-
-	// Detect if the chat template pre-opened <think> at the end of the prompt.
-	startsInThinking := promptEndsWithOpenThink(e.tokenizer, tokens)
-	thinkSplitter := decode.NewThinkingSplitter(startsInThinking)
-	var toolStream *toolgrammar.StreamParser
-	if len(req.Tools) > 0 {
-		toolStream = toolgrammar.NewStreamParser()
-	}
+	sampleOpts := e.buildSampleOptions(req)
 
 	var (
 		thinkingBuf  strings.Builder
 		contentBuf   strings.Builder
-		rawNonThink  strings.Builder
-		genTokens    []int32
+		toolCalls    []ollamaapi.ToolCall
+		genCount     int
 		finishReason = "stop"
 	)
 
-	eosTokens := decodeOpts.EOSTokens
+	// Fallback inline <think> splitter when model has no named Ollama parser.
+	var fallbackThink *inlineThinkSplitter
+	if p == nil {
+		fallbackThink = &inlineThinkSplitter{}
+	}
 
-	for tokID, genErr := range it.Tokens() {
-		if genErr != nil {
-			e.cache.Reset()
-			e.cachedTokens = nil
-			return nil, fmt.Errorf("mlx decode: %w", genErr)
+	emitDecoded := func(text string, done bool) error {
+		if text == "" && !done {
+			return nil
 		}
-		genTokens = append(genTokens, tokID)
-		chunk, _ := detok.Append(tokID)
-
-		if chunk != "" {
-			for _, seg := range thinkSplitter.Split(chunk) {
-				if seg.Type == decode.ContentTypeThinking {
-					thinkingBuf.WriteString(seg.Text)
-					if cb.OnThinking != nil {
-						cb.OnThinking(seg.Text)
-					}
-				} else {
-					rawNonThink.WriteString(seg.Text)
-					if toolStream != nil {
-						_, outText := toolStream.Feed(seg.Text)
-						if outText != "" {
-							contentBuf.WriteString(outText)
-							if cb.OnContent != nil {
-								cb.OnContent(outText)
-							}
-						}
-					} else {
-						contentBuf.WriteString(seg.Text)
-						if cb.OnContent != nil {
-							cb.OnContent(seg.Text)
-						}
-					}
+		if p != nil {
+			c, th, calls, err := p.Add(text, done)
+			if err != nil {
+				return err
+			}
+			if th != "" {
+				thinkingBuf.WriteString(th)
+				if cb.OnThinking != nil {
+					cb.OnThinking(th)
 				}
 			}
+			if c != "" {
+				contentBuf.WriteString(c)
+				if cb.OnContent != nil {
+					cb.OnContent(c)
+				}
+			}
+			if len(calls) > 0 {
+				toolCalls = append(toolCalls, calls...)
+			}
+			return nil
 		}
 
-		if isEOSToken(tokID, eosTokens) {
-			finishReason = "stop"
-			break
+		th, c := fallbackThink.Feed(text, done)
+		if th != "" {
+			thinkingBuf.WriteString(th)
+			if cb.OnThinking != nil {
+				cb.OnThinking(th)
+			}
 		}
-		if len(genTokens) >= maxTokens {
-			finishReason = "length"
-			break
-		}
-	}
-
-	if ctx.Err() != nil {
-		// Interrupted mid-generation: reset cache to guarantee clean state on next turn.
-		e.cache.Reset()
-		e.cachedTokens = nil
-		return nil, ctx.Err()
-	}
-
-	if toolStream != nil {
-		_, remText := toolStream.Flush()
-		if remText != "" {
-			contentBuf.WriteString(remText)
+		if c != "" {
+			contentBuf.WriteString(c)
 			if cb.OnContent != nil {
-				cb.OnContent(remText)
+				cb.OnContent(c)
 			}
 		}
+		return nil
 	}
 
-	// Update cached token sequence to match the cache offset.
-	nextCached := make([]int32, 0, len(tokens)+len(genTokens))
-	nextCached = append(nextCached, tokens...)
-	nextCached = append(nextCached, genTokens...)
-	if offset := e.cache.Offset(); offset <= len(nextCached) {
-		e.cachedTokens = nextCached[:offset]
-	} else {
-		e.cachedTokens = nextCached
+	runErr := e.worker.Do(ctx, func() error {
+		return e.generateOnThread(ctx, tokens, maxTokens, sampleOpts, &genCount, &finishReason, emitDecoded)
+	})
+	if runErr != nil {
+		return nil, runErr
 	}
 
-	// Assemble tool calls from toolgrammar stream parser, plus fallback parser for
-	// Qwen XML-style <tool_call><function=name><parameter=k>v</parameter></function></tool_call>.
-	var parsedCalls []api.ToolCall
-	finalContent := strings.TrimSpace(contentBuf.String())
-	if len(req.Tools) > 0 {
-		var rawCalls []*toolgrammar.Call
-		if toolStream != nil {
-			rawCalls = toolStream.AllCalls()
-		}
-		parsedCalls = convertToolCalls(rawCalls)
-		if len(parsedCalls) == 0 {
-			xmlCalls, stripped := parseQwenXMLToolCalls(rawNonThink.String())
-			if len(xmlCalls) > 0 {
-				parsedCalls = xmlCalls
-				finalContent = strings.TrimSpace(stripped)
-			}
-		}
-	}
-	if len(parsedCalls) > 0 {
+	convertedCalls := fromOllamaToolCalls(toolCalls)
+	if len(convertedCalls) > 0 {
 		finishReason = "tool_calls"
 	}
 
-	promptTokCount := len(tokens)
-	compTokCount := len(genTokens)
 	return &api.ChatResponse{
 		Message: api.Message{
 			Role:      "assistant",
-			Content:   finalContent,
-			ToolCalls: parsedCalls,
+			Content:   strings.TrimSpace(contentBuf.String()),
+			ToolCalls: convertedCalls,
 		},
 		Thinking:     thinkingBuf.String(),
 		FinishReason: finishReason,
 		Usage: &api.Usage{
-			PromptTokens:     promptTokCount,
-			CompletionTokens: compTokCount,
-			TotalTokens:      promptTokCount + compTokCount,
+			PromptTokens:     len(tokens),
+			CompletionTokens: genCount,
+			TotalTokens:      len(tokens) + genCount,
 		},
 	}, nil
 }
 
-func renderChatTokens(tok mlxlm.Tokenizer, msgs []api.Message, tools []api.ToolDefinition, effort string) ([]int32, error) {
-	chatCfg := buildChatTemplateConfig(tools, effort)
+func (e *Engine) generateOnThread(
+	ctx context.Context,
+	tokens []int32,
+	maxTokens int,
+	sampleOpts sample.Options,
+	genCount *int,
+	finishReason *string,
+	emit func(text string, done bool) error,
+) error {
+	// Reuse cached KV/recurrent state across turns whenever possible.
+	lcp := commonPrefixLen(e.cachedTokens, tokens)
+	if lcp == len(tokens) && lcp > 0 {
+		lcp-- // Keep at least 1 seed token for forward pass.
+	}
 
-	// 1. Try native structured chat template first (Qwen native tool_call / tool_response).
-	structured := make([]mlxlm.StructuredMessage, 0, len(msgs))
-	for _, m := range msgs {
-		sm := mlxlm.StructuredMessage{
-			Role:    m.Role,
-			Content: m.Content,
+	if lcp < len(e.cachedTokens) {
+		if lcp > 0 && restoreAllCaches(e.caches, lcp) {
+			e.cachedTokens = e.cachedTokens[:lcp]
+		} else {
+			freeCaches(e.caches)
+			e.caches = e.model.NewCaches()
+			e.cachedTokens = nil
+			lcp = 0
 		}
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			for _, tc := range m.ToolCalls {
-				argsRaw := json.RawMessage(strings.TrimSpace(tc.Function.Arguments))
-				if len(argsRaw) == 0 || !json.Valid(argsRaw) {
-					argsRaw = json.RawMessage("{}")
+	}
+
+	remaining := tokens[lcp:]
+	pos := lcp
+
+	// Chunked prefill for all tokens except the final decode seed token.
+	prefillEnd := len(remaining) - 1
+	for processed := 0; processed < prefillEnd; {
+		if err := ctx.Err(); err != nil {
+			e.resetCachesOnThread()
+			return err
+		}
+		n := min(prefillChunkSize, prefillEnd-processed)
+		mlx.Scoped(func() {
+			chunkIDs := mlx.FromValues(remaining[processed:processed+n], 1, n)
+			b := &batch.Batch{
+				InputIDs:     chunkIDs,
+				SeqOffsets:   []int32{int32(pos)},
+				SeqQueryLens: []int32{int32(n)},
+			}
+			e.model.Forward(b, cache.Layers(e.caches))
+			var state []*mlx.Array
+			for _, c := range e.caches {
+				if c != nil {
+					state = append(state, c.State()...)
 				}
-				sm.ToolCalls = append(sm.ToolCalls, mlxlm.StructuredToolCall{
-					ID:        tc.ID,
-					Name:      tc.Function.Name,
-					Arguments: argsRaw,
-				})
 			}
-		}
-		if m.Role == "tool" {
-			sm.ToolResult = &mlxlm.StructuredToolResult{
-				ToolCallID: m.ToolCallID,
-				Content:    m.Content,
-			}
-		}
-		structured = append(structured, sm)
-	}
-
-	if ids, err := mlxlm.ApplyStructuredChatTemplateConfig(tok, structured, true, chatCfg); err == nil {
-		return ids, nil
-	} else if !errors.Is(err, mlxlm.ErrStructuredChatUnsupported) {
-		// Fall through to text chat template if structured template failed for non-Qwen models.
-	}
-
-	// 2. Fallback: inject tool definitions into system prompt and render tool blocks inline.
-	plain := make([]mlxlm.Message, 0, len(msgs))
-	for _, m := range msgs {
-		plain = append(plain, mlxlm.Message{
-			Role:    m.Role,
-			Content: renderToolBlocksInline(m),
+			mlx.Eval(state...)
 		})
+		processed += n
+		pos += n
+		mlx.ClearCache()
 	}
-	if len(tools) > 0 {
-		toolPrompt := formatToolsForSystemPrompt(tools)
-		if toolPrompt != "" {
-			injected := false
-			for i := range plain {
-				if plain[i].Role == "system" {
-					plain[i].Content += "\n\n" + toolPrompt
-					injected = true
-					break
+
+	if err := ctx.Err(); err != nil {
+		e.resetCachesOnThread()
+		return err
+	}
+
+	// Register sequence slot with sampler.
+	e.seqCounter++
+	seqID := e.seqCounter
+	e.sampler.Add(seqID, sampleOpts, tokens)
+	defer e.sampler.Remove(seqID)
+
+	// Pipelined single-sequence decode: overlap GPU forward+sample with host detokenization.
+	stepForwardAndSample := func(tokArr *mlx.Array, offset int) sample.Result {
+		var logits *mlx.Array
+		logits = mlx.ScopedArrays(func() []*mlx.Array {
+			hidden, _ := e.model.Forward(&batch.Batch{
+				InputIDs:     tokArr,
+				SeqOffsets:   []int32{int32(offset)},
+				SeqQueryLens: []int32{int32(tokArr.Dim(1))},
+			}, cache.Layers(e.caches))
+			out := e.model.Unembed(hidden)
+			return []*mlx.Array{out.Slice(mlx.Slice(), mlx.Slice(out.Dim(1)-1), mlx.Slice())}
+		})[0]
+		res := e.sampler.Sample([]int{seqID}, logits.Squeeze(1))
+		mlx.AsyncEval(res.Arrays()...)
+		return res
+	}
+
+	pendingScope := mlx.NewScope()
+	defer pendingScope.Close()
+
+	seedTok := remaining[len(remaining)-1]
+	var pending sample.Result
+	mlx.Scoped(func() {
+		seedArr := mlx.FromValues([]int32{seedTok}, 1, 1)
+		pending = stepForwardAndSample(seedArr, pos)
+		pendingScope.Attach(pending.Arrays()...)
+	})
+	pos++
+
+	detok := &streamDetokenizer{
+		tok:   e.tok,
+		stops: e.stopStrings,
+	}
+
+	generated := make([]int32, 0, min(maxTokens, 512))
+	for step := 0; step < maxTokens; step++ {
+		if err := ctx.Err(); err != nil {
+			e.resetCachesOnThread()
+			return err
+		}
+
+		// Synchronize current pending token before deciding whether to dispatch next step.
+		id := pending.Token.Int()
+		if e.tok.IsEOS(id) {
+			*finishReason = "stop"
+			break
+		}
+
+		generated = append(generated, id)
+		*genCount = len(generated)
+
+		chunk, stopped := detok.push(id)
+		if chunk != "" {
+			if err := emit(chunk, false); err != nil {
+				e.resetCachesOnThread()
+				return err
+			}
+		}
+		if stopped {
+			*finishReason = "stop"
+			break
+		}
+		if len(generated) >= maxTokens {
+			*finishReason = "length"
+			break
+		}
+
+		// Dispatch next forward+sample in a fresh scope while releasing previous pending arrays.
+		nextScope := mlx.NewScope()
+		var nextPending sample.Result
+		mlx.Scoped(func() {
+			nextIn := pending.Token.ExpandDims(-1)
+			if nextIn.NumDims() == 1 {
+				nextIn = nextIn.Reshape(1, 1)
+			}
+			nextPending = stepForwardAndSample(nextIn, pos)
+			nextScope.Attach(nextPending.Arrays()...)
+		})
+		pendingScope.Close()
+		pendingScope = nextScope
+		pending = nextPending
+		pos++
+	}
+
+	// Flush any remaining buffered UTF-8 / non-stop bytes and drain parser.
+	if rem := detok.flush(); rem != "" {
+		if err := emit(rem, false); err != nil {
+			return err
+		}
+	}
+	if err := emit("", true); err != nil {
+		return err
+	}
+
+	// Record exact token sequence currently stored in the live caches (up to cache offset).
+	allTokens := make([]int32, 0, len(tokens)+len(generated))
+	allTokens = append(allTokens, tokens...)
+	allTokens = append(allTokens, generated...)
+	if offset := minCacheOffset(e.caches); offset >= 0 && offset <= len(allTokens) {
+		e.cachedTokens = allTokens[:offset]
+	} else {
+		e.cachedTokens = nil
+	}
+
+	mlx.ClearCache()
+	return nil
+}
+
+func (e *Engine) resetCachesOnThread() {
+	freeCaches(e.caches)
+	e.caches = e.model.NewCaches()
+	e.cachedTokens = nil
+	mlx.ClearCache()
+}
+
+func (e *Engine) renderPrompt(msgs []ollamaapi.Message, tools []ollamaapi.Tool, think *ollamaapi.ThinkValue) (string, error) {
+	if e.rendererName != "" {
+		return renderers.RenderWithRenderer(e.rendererName, msgs, tools, think)
+	}
+	if e.tmpl != nil {
+		var buf bytes.Buffer
+		v := ollamatemplate.Values{
+			Messages: msgs,
+			Tools:    tools,
+		}
+		if think != nil && think.Value != nil {
+			v.IsThinkSet = true
+			switch tv := think.Value.(type) {
+			case bool:
+				v.Think = tv
+			case string:
+				if tv == "off" || tv == "none" {
+					v.Think = false
+				} else {
+					v.Think = true
+					v.ThinkLevel = tv
 				}
 			}
-			if !injected {
-				plain = append([]mlxlm.Message{{Role: "system", Content: toolPrompt}}, plain...)
-			}
 		}
+		if err := e.tmpl.Execute(&buf, v); err != nil {
+			return "", err
+		}
+		return buf.String(), nil
 	}
-
-	return mlxlm.ApplyChatTemplateConfig(tok, plain, true, chatCfg)
+	// Minimal ChatML fallback if neither named renderer nor template layer exists.
+	var b strings.Builder
+	for _, m := range msgs {
+		fmt.Fprintf(&b, "<|im_start|>%s\n%s<|im_end|>\n", m.Role, m.Content)
+	}
+	b.WriteString("<|im_start|>assistant\n")
+	return b.String(), nil
 }
 
-func buildChatTemplateConfig(tools []api.ToolDefinition, effort string) mlxlm.ChatTemplateConfig {
-	var cfg mlxlm.ChatTemplateConfig
-	norm := api.NormalizeReasoningEffort(effort)
-	switch norm {
-	case "none":
-		v := false
-		cfg.EnableThinking = &v
-	case "low", "medium", "high", "xhigh":
-		v := true
-		cfg.EnableThinking = &v
+func (e *Engine) buildSampleOptions(req api.ChatRequest) sample.Options {
+	opts := sample.Options{
+		Temperature:   0.6,
+		TopP:          0.95,
+		TopK:          40,
+		RepeatLastN:   64,
+		RepeatPenalty: 1.0,
+		Seed:          -1,
 	}
-	for _, td := range tools {
-		if raw, err := json.Marshal(td); err == nil {
-			cfg.Tools = append(cfg.Tools, json.RawMessage(raw))
-		}
+
+	// Apply model-authored generation defaults first, then Modelfile params, then explicit user override.
+	applySampleParams(&opts, e.genDefaults)
+	applySampleParams(&opts, e.params)
+
+	if req.Temperature != nil {
+		opts.Temperature = float32(*req.Temperature)
 	}
-	return cfg
+	return opts
 }
 
-func formatToolsForSystemPrompt(tools []api.ToolDefinition) string {
-	tgTools := make([]toolgrammar.Tool, 0, len(tools))
-	for _, td := range tools {
-		t := toolgrammar.Tool{
-			Name:        td.Function.Name,
-			Description: td.Function.Description,
-		}
-		if td.Function.Parameters != nil {
-			if raw, err := json.Marshal(td.Function.Parameters); err == nil {
-				_ = json.Unmarshal(raw, &t.Parameters)
-			}
-		}
-		tgTools = append(tgTools, t)
+func applySampleParams(opts *sample.Options, m map[string]any) {
+	if len(m) == 0 {
+		return
 	}
-	return toolgrammar.FormatToolsPrompt(tgTools)
+	if v, ok := paramFloat32(m["temperature"]); ok {
+		opts.Temperature = v
+	}
+	if v, ok := paramFloat32(m["top_p"]); ok {
+		opts.TopP = v
+	}
+	if v, ok := paramInt(m["top_k"]); ok {
+		opts.TopK = v
+	}
+	if v, ok := paramFloat32(m["min_p"]); ok {
+		opts.MinP = v
+	}
+	if v, ok := paramFloat32(m["repeat_penalty"]); ok {
+		opts.RepeatPenalty = v
+	}
+	if v, ok := paramFloat32(m["presence_penalty"]); ok {
+		opts.PresencePenalty = v
+	}
+	if v, ok := paramFloat32(m["frequency_penalty"]); ok {
+		opts.FrequencyPenalty = v
+	}
 }
 
-func renderToolBlocksInline(m api.Message) string {
-	switch m.Role {
-	case "assistant":
-		if len(m.ToolCalls) == 0 {
-			return m.Content
+// loadTensorsFromManifest mirrors Ollama's 3-phase tensor loader so NVFP4 .scale
+// and .bias/_qbias companions map identically to Ollama's native MLX runner.
+func loadTensorsFromManifest(root *model.Root, skippedTensors []string) (map[string]*mlx.Array, error) {
+	skip := make(map[string]bool, len(skippedTensors))
+	for _, name := range skippedTensors {
+		skip[name] = true
+	}
+
+	rawTensors := make(map[string]*mlx.Array)
+	seen := make(map[string]bool)
+	for _, layer := range root.Manifest.TensorLayers() {
+		if seen[layer.Digest] {
+			continue
 		}
-		var b strings.Builder
-		b.WriteString(m.Content)
-		for _, tc := range m.ToolCalls {
-			callObj := map[string]any{
-				"id":   tc.ID,
-				"name": tc.Function.Name,
+		seen[layer.Digest] = true
+		blobPath, err := manifest.BlobsPath(layer.Digest)
+		if err != nil {
+			return nil, err
+		}
+		for name, arr := range mlx.Load(blobPath) {
+			if skip[name] {
+				continue
 			}
-			var args any
-			if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil {
-				callObj["arguments"] = args
+			rawTensors[name] = arr
+		}
+	}
+
+	scaleBaseNames := make(map[string]bool)
+	allTensors := make(map[string]*mlx.Array, len(rawTensors))
+	for name, arr := range rawTensors {
+		if strings.HasSuffix(name, ".scale") {
+			baseName := strings.TrimSuffix(name, ".scale")
+			allTensors[baseName+"_scale"] = arr
+			scaleBaseNames[baseName] = true
+		}
+	}
+	for name, arr := range rawTensors {
+		if strings.HasSuffix(name, ".scale") {
+			continue
+		}
+		if strings.HasSuffix(name, ".bias") && !strings.HasSuffix(name, ".weight_qbias") {
+			baseName := strings.TrimSuffix(name, ".bias")
+			if scaleBaseNames[baseName] {
+				allTensors[baseName+"_qbias"] = arr
 			} else {
-				callObj["arguments"] = tc.Function.Arguments
+				allTensors[name] = arr
 			}
-			if data, err := json.Marshal(callObj); err == nil {
-				b.WriteString("\n<tool_call>\n")
-				b.Write(data)
-				b.WriteString("\n</tool_call>\n")
+		} else {
+			allTensors[name] = arr
+		}
+	}
+	return allTensors, nil
+}
+
+func readManifestAuxLayers(m *manifest.Manifest) (map[string]any, []string, *ollamatemplate.Template) {
+	if m == nil {
+		return nil, nil, nil
+	}
+	var (
+		params map[string]any
+		stops  []string
+		tmpl   *ollamatemplate.Template
+	)
+	for _, layer := range m.Layers {
+		blobPath, err := manifest.BlobsPath(layer.Digest)
+		if err != nil {
+			continue
+		}
+		switch layer.MediaType {
+		case "application/vnd.ollama.image.params":
+			if raw, err := os.ReadFile(blobPath); err == nil {
+				var p map[string]any
+				if json.Unmarshal(raw, &p) == nil {
+					params = p
+					stops = extractStopStrings(p["stop"])
+				}
+			}
+		case "application/vnd.ollama.image.template":
+			if raw, err := os.ReadFile(blobPath); err == nil {
+				if parsed, err := ollamatemplate.Parse(string(raw)); err == nil {
+					tmpl = parsed
+				}
 			}
 		}
-		return b.String()
-	case "tool":
-		var b strings.Builder
-		b.WriteString("<tool_response>")
-		b.WriteString(m.Content)
-		b.WriteString("</tool_response>")
-		return b.String()
+	}
+	return params, stops, tmpl
+}
+
+func extractStopStrings(v any) []string {
+	switch s := v.(type) {
+	case string:
+		if s != "" {
+			return []string{s}
+		}
+	case []any:
+		var out []string
+		for _, item := range s {
+			if str, ok := item.(string); ok && str != "" {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func configureWiredMemory() {
+	if !mlx.GPUIsAvailable() {
+		return
+	}
+	active := mlx.ActiveMemory()
+	maxRec, err := mlx.MaxRecommendedWorkingSetSize()
+	if err != nil || maxRec == 0 {
+		return
+	}
+	limit := min(active, maxRec)
+	_, _ = mlx.SetWiredLimit(limit)
+}
+
+func toOllamaMessages(msgs []api.Message) []ollamaapi.Message {
+	out := make([]ollamaapi.Message, 0, len(msgs))
+	for _, m := range msgs {
+		om := ollamaapi.Message{
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCallID: m.ToolCallID,
+		}
+		for i, tc := range m.ToolCalls {
+			args := ollamaapi.NewToolCallFunctionArguments()
+			if strings.TrimSpace(tc.Function.Arguments) != "" {
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+			}
+			om.ToolCalls = append(om.ToolCalls, ollamaapi.ToolCall{
+				ID: tc.ID,
+				Function: ollamaapi.ToolCallFunction{
+					Index:     i,
+					Name:      tc.Function.Name,
+					Arguments: args,
+				},
+			})
+		}
+		out = append(out, om)
+	}
+	return out
+}
+
+func toOllamaTools(tools []api.ToolDefinition) []ollamaapi.Tool {
+	if len(tools) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		return nil
+	}
+	var out []ollamaapi.Tool
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func toOllamaThinkValue(effort string) *ollamaapi.ThinkValue {
+	e := strings.TrimSpace(strings.ToLower(effort))
+	switch e {
+	case "":
+		return nil
+	case "off", "none", "false", "disabled", "0":
+		return &ollamaapi.ThinkValue{Value: "off"}
+	case "true", "on", "1":
+		return &ollamaapi.ThinkValue{Value: true}
+	case "low", "medium", "high", "xhigh":
+		return &ollamaapi.ThinkValue{Value: e}
 	default:
-		return m.Content
+		return &ollamaapi.ThinkValue{Value: e}
 	}
 }
 
-func convertToolCalls(calls []*toolgrammar.Call) []api.ToolCall {
+func fromOllamaToolCalls(calls []ollamaapi.ToolCall) []api.ToolCall {
 	if len(calls) == 0 {
 		return nil
 	}
 	out := make([]api.ToolCall, 0, len(calls))
-	for i, c := range calls {
-		if c == nil || c.Name == "" {
-			continue
-		}
-		id := c.ID
+	for i, tc := range calls {
+		id := tc.ID
 		if id == "" {
 			id = fmt.Sprintf("call_%d", i+1)
 		}
-		var argsJSON string
-		if c.Arguments != nil {
-			if raw, err := json.Marshal(c.Arguments); err == nil {
-				argsJSON = string(raw)
-			}
-		}
-		if argsJSON == "" {
-			argsJSON = strings.TrimSpace(c.RawArguments)
-		}
-		if argsJSON == "" {
-			argsJSON = "{}"
+		argsRaw, err := json.Marshal(tc.Function.Arguments)
+		if err != nil || len(argsRaw) == 0 || string(argsRaw) == "null" {
+			argsRaw = []byte("{}")
 		}
 		out = append(out, api.ToolCall{
 			ID:   id,
 			Type: "function",
 			Function: api.FunctionCall{
-				Name:      c.Name,
-				Arguments: argsJSON,
+				Name:      tc.Function.Name,
+				Arguments: string(argsRaw),
 			},
 		})
 	}
 	return out
 }
 
-var (
-	qwenXMLBlockRe = regexp.MustCompile(`(?s)<tool_call>\s*<function=([^>\s]+)>\s*(.*?)\s*</function>\s*</tool_call>`)
-	qwenXMLParamRe = regexp.MustCompile(`(?s)<parameter=([^>\s]+)>(.*?)</parameter>`)
-)
-
-// parseQwenXMLToolCalls parses Qwen3-Coder / Qwen4 XML tool calls of the form:
-// <tool_call><function=bash><parameter=command>ls -la</parameter></function></tool_call>
-func parseQwenXMLToolCalls(text string) ([]api.ToolCall, string) {
-	matches := qwenXMLBlockRe.FindAllStringSubmatch(text, -1)
-	if len(matches) == 0 {
-		return nil, text
-	}
-	var out []api.ToolCall
-	for i, m := range matches {
-		fnName := strings.TrimSpace(m[1])
-		body := m[2]
-		args := make(map[string]any)
-		for _, pm := range qwenXMLParamRe.FindAllStringSubmatch(body, -1) {
-			k := strings.TrimSpace(pm[1])
-			v := strings.TrimPrefix(pm[2], "\n")
-			v = strings.TrimSuffix(v, "\n")
-			args[k] = v
+func freeCaches(caches []cache.Cache) {
+	for _, c := range caches {
+		if c != nil {
+			c.Free()
 		}
-		rawArgs, _ := json.Marshal(args)
-		out = append(out, api.ToolCall{
-			ID:   fmt.Sprintf("call_%d", i+1),
-			Type: "function",
-			Function: api.FunctionCall{
-				Name:      fnName,
-				Arguments: string(rawArgs),
-			},
-		})
 	}
-	stripped := qwenXMLBlockRe.ReplaceAllString(text, "")
-	return out, stripped
 }
 
-func promptEndsWithOpenThink(tok mlxlm.Tokenizer, tokens []int32) bool {
-	if len(tokens) == 0 {
+func restoreAllCaches(caches []cache.Cache, target int) bool {
+	if len(caches) == 0 {
 		return false
 	}
-	tail := tokens
-	if len(tail) > 8 {
-		tail = tail[len(tail)-8:]
+	for _, c := range caches {
+		if c == nil {
+			continue
+		}
+		if !c.Restore(nil, target) {
+			return false
+		}
 	}
-	decoded, err := tok.Decode(tail)
-	if err != nil {
-		return false
+	return true
+}
+
+func minCacheOffset(caches []cache.Cache) int {
+	if len(caches) == 0 {
+		return 0
 	}
-	openIdx := strings.LastIndex(decoded, "<think>")
-	closeIdx := strings.LastIndex(decoded, "</think>")
-	return openIdx >= 0 && openIdx > closeIdx
+	best := -1
+	for _, c := range caches {
+		if c == nil {
+			continue
+		}
+		off := c.Offset()
+		if best < 0 || off < best {
+			best = off
+		}
+	}
+	return best
 }
 
 func commonPrefixLen(a, b []int32) int {
@@ -590,51 +973,147 @@ func commonPrefixLen(a, b []int32) int {
 	return i
 }
 
-func allLayersTrimmable(c *models.MultiLayerCache) bool {
-	if c == nil {
-		return false
-	}
-	for _, layer := range c.Caches() {
-		if _, ok := layer.(interface{ Trim(int) int }); !ok {
-			return false
-		}
-	}
-	return true
+// streamDetokenizer buffers incomplete UTF-8 byte sequences and potential stop-string prefixes.
+type streamDetokenizer struct {
+	tok   *tokenizer.Tokenizer
+	stops []string
+	buf   []byte
 }
 
-func isEOSToken(tok int32, eos []int32) bool {
-	for _, e := range eos {
-		if tok == e {
-			return true
+func (d *streamDetokenizer) push(id int32) (string, bool) {
+	d.buf = append(d.buf, d.tok.Decode([]int32{id})...)
+
+	// Check for full stop string match.
+	s := string(d.buf)
+	stopIdx := -1
+	for _, stop := range d.stops {
+		if stop == "" {
+			continue
+		}
+		if idx := strings.Index(s, stop); idx >= 0 && (stopIdx < 0 || idx < stopIdx) {
+			stopIdx = idx
 		}
 	}
-	return false
+	if stopIdx >= 0 {
+		emit := s[:stopIdx]
+		d.buf = nil
+		return emit, true
+	}
+
+	// Hold back any suffix that could be a prefix of a stop string.
+	hold := 0
+	for _, stop := range d.stops {
+		if n := suffixPrefixLen(s, stop); n > hold {
+			hold = n
+		}
+	}
+
+	// Also hold back incomplete trailing UTF-8 bytes.
+	safeEnd := len(d.buf) - hold
+	for safeEnd > 0 && !utf8.Valid(d.buf[:safeEnd]) && len(d.buf)-safeEnd < utf8.UTFMax {
+		safeEnd--
+	}
+	if safeEnd <= 0 {
+		return "", false
+	}
+	emit := string(d.buf[:safeEnd])
+	d.buf = append(d.buf[:0], d.buf[safeEnd:]...)
+	return emit, false
 }
 
-func asFloat64(v any) (float64, bool) {
+func (d *streamDetokenizer) flush() string {
+	if len(d.buf) == 0 {
+		return ""
+	}
+	out := string(d.buf)
+	d.buf = nil
+	return out
+}
+
+func suffixPrefixLen(s, stop string) int {
+	maxN := len(stop) - 1
+	if len(s) < maxN {
+		maxN = len(s)
+	}
+	for n := maxN; n > 0; n-- {
+		if strings.HasSuffix(s, stop[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
+type inlineThinkSplitter struct {
+	inThink bool
+	buf     string
+}
+
+func (s *inlineThinkSplitter) Feed(chunk string, done bool) (thinking, content string) {
+	s.buf += chunk
+	var tb, cb strings.Builder
+	for len(s.buf) > 0 {
+		if !s.inThink {
+			if idx := strings.Index(s.buf, "<think>"); idx >= 0 {
+				cb.WriteString(s.buf[:idx])
+				s.buf = s.buf[idx+len("<think>"):]
+				s.inThink = true
+				continue
+			}
+			keep := 0
+			if !done {
+				keep = suffixPrefixLen(s.buf, "<think>")
+			}
+			emit := len(s.buf) - keep
+			if emit > 0 {
+				cb.WriteString(s.buf[:emit])
+				s.buf = s.buf[emit:]
+			}
+			break
+		}
+		if idx := strings.Index(s.buf, "</think>"); idx >= 0 {
+			tb.WriteString(s.buf[:idx])
+			s.buf = s.buf[idx+len("</think>"):]
+			s.inThink = false
+			continue
+		}
+		keep := 0
+		if !done {
+			keep = suffixPrefixLen(s.buf, "</think>")
+		}
+		emit := len(s.buf) - keep
+		if emit > 0 {
+			tb.WriteString(s.buf[:emit])
+			s.buf = s.buf[emit:]
+		}
+		break
+	}
+	return tb.String(), cb.String()
+}
+
+func paramFloat32(v any) (float32, bool) {
 	switch n := v.(type) {
 	case float64:
-		return n, true
+		return float32(n), true
 	case int:
-		return float64(n), true
-	case json.Number:
-		f, err := n.Float64()
-		return f, err == nil
-	default:
-		return 0, false
+		return float32(n), true
+	case []any:
+		if len(n) > 0 {
+			return paramFloat32(n[0])
+		}
 	}
+	return 0, false
 }
 
-func asInt(v any) (int, bool) {
+func paramInt(v any) (int, bool) {
 	switch n := v.(type) {
-	case int:
-		return n, true
 	case float64:
 		return int(n), true
-	case json.Number:
-		i, err := n.Int64()
-		return int(i), err == nil
-	default:
-		return 0, false
+	case int:
+		return n, true
+	case []any:
+		if len(n) > 0 {
+			return paramInt(n[0])
+		}
 	}
+	return 0, false
 }

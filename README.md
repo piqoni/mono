@@ -1,62 +1,68 @@
-# mono (`go-mlx` branch — in-process Go MLX inference)
+# mono (`go-mlx-2` branch — in-process Ollama Go MLX inference)
 
-A minimal, air-gapped Go agent harness inspired by Microsoft Research's [FreeHand](https://microsoft.github.io/FreeHand/) that runs **in-process Apple Silicon MLX inference directly inside the `mono` binary** via [`github.com/tmc/mlx-go-lm`](https://github.com/tmc/mlx-go-lm) — **no Ollama daemon, no local HTTP server, and zero network attack surface**.
+A minimal, air-gapped Go agent harness inspired by Microsoft Research's [FreeHand](https://microsoft.github.io/FreeHand/) that runs **Ollama's own Go MLX inference engine (`github.com/ollama/ollama/mlx` + `mlxrunner/model`) directly inside the `mono` binary** — **no `ollama serve` daemon, no listening TCP ports, no HTTP server, and native `qwen4:35b-a3b-nvfp4` support**.
 
-> Looking for the zero-dependency HTTP client (`http://localhost:11434/v1`) version? Switch to the `main` branch.
+> Branch comparison:
+> - `main` — zero-dependency HTTP client (`http://localhost:11434/v1`)
+> - `go-mlx` — in-process inference via `github.com/tmc/mlx-go-lm` (supports up through Qwen3.5 / Gemma4; no `qwen4_moe` yet)
+> - `go-mlx-2` *(this branch)* — in-process inference via Ollama's native Go MLX engine (`qwen4_moe` + NVFP4 + native Qwen4 `off|low|high|xhigh` renderer & parser)
 
-## How It Eliminates Surface Area
+## Trade-offs: What You Gain vs. What You Lose
 
-- **No daemon, no listening sockets:** `mono` never connects to `localhost:11434` and never imports an HTTP client in `cmd/mono`.
-- **Reads downloaded model files directly:** Resolves Ollama model tags (default `qwen4:35b-a3b-nvfp4`) straight from `~/.ollama/models` (`$OLLAMA_MODELS`) using **zero-copy symlinks** into `~/.mono/cache/models/` (no weight duplication), or accepts a direct local directory / `.gguf` path.
-- **Air-gapped native library guard:** `internal/airgap` disables `mlx-go` online auto-downloads (`MLX_NO_DOWNLOAD=1`) before MLX initializes and auto-discovers pre-staged native libraries in `<mono-binary-dir>/libs/` or `~/.mono/libs/`.
-- **FreeHand design:** Single `bash(command, timeout_s)` tool, ~170-word runtime prompt, editable `~/.mono/sessions/<id>/transcript.json` with automatic rollback on invalid edits, hybrid-safe persistent KV cache across turns, and live token/context meter.
+### What you gain
+- **Zero network / daemon attack surface:** No `ollama serve` process, no port `11434`, no HTTP client in `cmd/mono`, and zero online auto-download code.
+- **Native `qwen4:35b-a3b-nvfp4` support:** Uses Ollama `v0.40.22`'s `qwen4_exp` (`Qwen4MoeForConditionalGeneration`) with NVFP4 quantization, Qwen Sparse Attention (QSA), Gated DeltaNet, host-backed PLE N-gram tables, plus Ollama's exact `qwen4` prompt renderer (`off`/`low`/`high`/`xhigh`) and streaming XML tool-call parser.
+- **Direct `~/.ollama/models` reading:** Reads manifests and blobs in place — zero disk duplication, zero format conversion.
+- **All FreeHand features intact:** Single `bash(command, timeout_s)` tool, ~170-word prompt, editable `~/.mono/sessions/<id>/transcript.json` with validation/rollback, persistent prefix KV/state caching across turns, and live token meter.
 
-## Prerequisites & Air-Gapped Staging
+### What you lose / trade off
+- **Larger dependency tree & CGO at build time:** Unlike `main` (stdlib-only, `CGO_ENABLED=0`), importing `github.com/ollama/ollama` pulls Ollama's module graph and requires `CGO_ENABLED=1` (standard Xcode CLI tools `clang`) to compile its small `dlopen` C shim (`mlx/dynamic.c`). Binary is ~15 MB.
+- **Depends on Ollama's `libmlxc.dylib` runtime library:** The Go binary dynamically loads Ollama's compiled `libmlxc.dylib` / `libmlx.dylib` / `mlx.metallib` (typically already present in `/Applications/Ollama.app/Contents/Resources/` — no daemon needed).
+- **No built-in speculative draft decoding or multi-client batching yet:** `go-mlx-2` runs a clean single-user pipelined decoder (plenty fast for interactive CLI use, simpler to audit), whereas `ollama serve` also runs multi-request batching and optional draft-model speculation.
+- **Model stays resident only while `mono` is running:** Exiting `mono` frees GPU memory immediately (no background keep-alive daemon; cold-load happens on each new `mono` launch).
+- **Coupled to Ollama internal package APIs:** `mlxrunner/model` and `mlx` are Ollama's internal Go packages (not a semver-frozen SDK), so future `ollama` module bumps may require minor adapter updates in `internal/mlxengine/engine.go`.
 
-Because `mlx-go` uses `purego` (no CGO required at compile time), the Go binary dynamically loads the pinned MLX native libraries (`libmlx.dylib`, `libmlxc.dylib`, `libmlxcext.dylib`, `mlx.metallib` for `v0.32.2-rev2`).
+## Build & Setup on Target Mac
 
-### 1. Build `mono`
-
-Requires Go 1.26.2+ (Apple Silicon macOS):
+### 1. Build `mono` (requires Go 1.26.11+ and Xcode Command Line Tools)
 
 ```bash
-go build -ldflags="-s -w" -o mono ./cmd/mono
+CGO_ENABLED=1 go build -ldflags="-s -w" -o mono-mlx ./cmd/mono
 ```
 
-### 2. Stage MLX Native Libraries (once, for air-gapped machines)
+### 2. Provide Ollama's MLX Native Libraries (no daemon needed)
 
-On a machine with internet access, fetch the pinned library bundle using `mlx-go`'s setup tool (or copy from `~/.cache/mlx-go/libs/v0.32.2-rev2/darwin-arm64/`):
+Ollama's Go `mlx` package searches for `libmlxc.dylib` (and `mlx_metal_v4` / `mlx_metal_v3` subdirs) in:
+- `<dir-of-mono-mlx>/lib/ollama`
+- `<dir-of-mono-mlx>/../lib/ollama`
+- `<dir-of-mono-mlx>`
+
+If Ollama.app is installed on the machine (you do **not** need to run it):
 
 ```bash
-go run github.com/tmc/mlx-go/cmd/mlx-lib-setup@v0.1.1
+mkdir -p ./lib
+ln -s /Applications/Ollama.app/Contents/Resources ./lib/ollama
 ```
 
-Copy the resulting directory (`libmlx.dylib`, `libmlxc.dylib`, `libmlxcext.dylib`, `libjaccl.dylib`, `mlx.metallib`) to the air-gapped machine into any of:
-- `./libs/` right next to the `mono` binary *(auto-detected)*
-- `~/.mono/libs/` *(auto-detected)*
-- `~/.cache/mlx-go/libs/v0.32.2-rev2/darwin-arm64/`
-- Any directory pointed to by `MLX_LIB_PATH`
+Or for a completely standalone air-gapped bundle without Ollama.app, copy Ollama's `mlx_metal_v*` directory (or `libmlxc.dylib`, `libmlx.dylib`, `mlx.metallib`) into `./lib/ollama/`.
 
-*(If you are testing on an online machine and want `mlx-go` to auto-download the libraries once, run with `MLX_NO_DOWNLOAD=0 ./mono ...`.)*
-
-### 3. Verify Downloaded Model Resolution (no GPU load)
+### 3. Verify & Run
 
 ```bash
-# List locally downloaded Ollama models (no Ollama daemon needed)
-./mono --list-models
+# List locally downloaded Ollama models (reads ~/.ollama/models directly)
+./mono-mlx --list-models
 
-# Verify manifest -> zero-copy symlink resolution for the default model
-./mono --resolve-model
-./mono --resolve-model --model qwen4:35b-a3b-nvfp4
+# Run interactive REPL with default model (qwen4:35b-a3b-nvfp4)
+./mono-mlx
+
+# Override reasoning effort (off | low | high | xhigh) or model
+./mono-mlx --effort xhigh
+./mono-mlx --model qwen4:35b-a3b-nvfp4 --effort low "run go test and fix failures"
 ```
 
 ## Configuration
 
-`mono` defaults to:
-- **Model:** `qwen4:35b-a3b-nvfp4`
-- **Ollama store:** `$OLLAMA_MODELS` or `~/.ollama/models`
-
-Optionally create `~/.mono/agent/settings.json` (or run `mono --init-config`):
+Optionally create `~/.mono/agent/settings.json` (or run `mono-mlx --init-config`):
 
 ```json
 {
@@ -78,47 +84,14 @@ CLI flags > Environment variables > `~/.mono/agent/settings.json` > Built-in def
 
 | Setting | Env Var | CLI Flag | Notes |
 |---|---|---|---|
-| `model` | `MONO_MODEL` | `--model` | Ollama tag (default `qwen4:35b-a3b-nvfp4`) or local dir / `.gguf` path |
+| `model` | `MONO_MODEL` | `--model` | Default `qwen4:35b-a3b-nvfp4` |
 | `ollama_models_dir` | `MONO_OLLAMA_MODELS` / `OLLAMA_MODELS` | `--ollama-models` | Default `~/.ollama/models` |
-| `model_cache_dir` | `MONO_MODEL_CACHE_DIR` | `--model-cache` | Zero-copy symlink view dir (default `~/.mono/cache/models`) |
-| `effort` | `MONO_EFFORT` | `--effort` | `off`/`none` disables thinking; `low`/`medium`/`high`/`xhigh` enables thinking |
+| `effort` | `MONO_EFFORT` | `--effort` | Qwen4 native: `off`, `low`, `high`, `xhigh` |
 | `context_window` | `MONO_CONTEXT_WINDOW` | `--context-window` | Optional token limit for meter `%` |
 | `default_timeout_s` | `MONO_TIMEOUT_S` | `--timeout` | Default `120` |
 | `max_tokens` | `MONO_MAX_TOKENS` | `--max-tokens` | Default `8192` |
-| `temperature` | `MONO_TEMPERATURE` | `--temperature` | Optional sampling temperature (falls back to Ollama params layer or `0.6`) |
+| `temperature` | `MONO_TEMPERATURE` | `--temperature` | Overrides model/Modelfile default |
 | `shell` | `MONO_SHELL` | `--shell` | Default `$SHELL` or `/bin/bash` |
 | `show_thinking` | `MONO_SHOW_THINKING` | `--show-thinking` | `true` or `false` |
 | `confirm_bash` | `MONO_CONFIRM_BASH` | `--confirm` | Ask `[y/N]` before each bash command |
 | `sessions_dir` | `MONO_SESSIONS_DIR` | `--sessions-dir` | Default `~/.mono/sessions` |
-
-## Usage
-
-Interactive REPL:
-```bash
-mono
-mono --model qwen4:35b-a3b-nvfp4 --effort high
-mono --model /path/to/local-mlx-model-dir
-mono --continue
-```
-
-One-shot / non-interactive:
-```bash
-mono "run the test suite and fix any failures"
-mono -p "summarize git log -n 10"
-cat error.log | mono
-```
-
-Interactive commands:
-- `/status` — show active model, resolved local weights path, effort, session, and meter
-- `/models` — list locally downloaded Ollama models
-- `/model <tag-or-path>` — unload current model and load another local model into MLX
-- `/effort <off|none|low|medium|high|xhigh|default>` — toggle thinking mode
-- `/thinking [on|off]` — toggle reasoning trace display
-- `/transcript` — show editable `transcript.json` path and message count
-- `/new` — start a fresh session and reset KV cache
-- `/quit` — exit
-
-## Important Compatibility Note for Qwen4 / NVFP4
-
-- `ollamastore.Resolve` handles Ollama OCI manifests (both GGUF blobs and multi-shard safetensors/NVFP4 layers) as well as direct HuggingFace/MLX local directories.
-- Because `qwen4` (`qwen4_moe`) is a brand-new architecture, if your `config.json`'s `model_type` is newer than `github.com/tmc/mlx-go-lm v0.1.1`'s built-in model registry, `mlxengine.Open` will surface the exact `mlxlm` loader error immediately so you can update `github.com/tmc/mlx-go-lm` as soon as upstream adds the matching `model_type`.
