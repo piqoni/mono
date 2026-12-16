@@ -433,19 +433,14 @@ func (m *Model) materializeDerivedWeights() error {
 }
 
 func shouldPromotePLEToGPU(pleBytes uint64) bool {
-	if v := os.Getenv("MONO_PLE_HOST"); v != "" {
-		return v == "0" || v == "false"
+	// Match Ollama's Qwen4 runner: keep large NVFP4 PLE n-gram tables host-mmap'd
+	// by default so they don't consume ~15 GB of wired GPU RAM or inflate load time.
+	// Users on high-RAM Macs can opt in explicitly via MONO_PLE_HOST=0.
+	v := os.Getenv("MONO_PLE_HOST")
+	if v == "0" || v == "false" {
+		return pleBytes > 0 && mlx.Metal.IsAvailable()
 	}
-	if pleBytes == 0 || !mlx.Metal.IsAvailable() {
-		return false
-	}
-	info, err := mlx.Metal.DeviceInfo()
-	if err != nil || info.MaxRecommendedWorkingSetSize == 0 {
-		return false
-	}
-	active := uint64(mlx.GetActiveMemory())
-	const headroom = 4 * 1024 * 1024 * 1024 // keep >= 4 GiB for KV cache + activations
-	return active+pleBytes+headroom <= uint64(info.MaxRecommendedWorkingSetSize)
+	return false
 }
 
 func configureWiredMemory() {

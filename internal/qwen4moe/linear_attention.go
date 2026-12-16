@@ -245,8 +245,12 @@ func (a *linearAttention) Forward(ctx context.Context, x *mlx.Array, cache *laye
 		normW = mlx.Astype(normW, outDtype)
 	}
 	out = fast.RMSNorm(out, normW, cfg.RMSNormEps, nil)
-	if res, err := getCompiledLinearOutGate().Compute(ctx, out, z); err == nil && len(res) == 1 {
-		out = res[0]
+	if useSubgraphCompile() {
+		if res, err := getCompiledLinearOutGate().Compute(ctx, out, z); err == nil && len(res) == 1 {
+			out = res[0]
+		} else {
+			out = mlx.Astype(mlx.Multiply(mlx.Astype(out, mlx.Float32), mlx.Sigmoid(mlx.Astype(z, mlx.Float32))), outDtype)
+		}
 	} else {
 		out = mlx.Astype(mlx.Multiply(mlx.Astype(out, mlx.Float32), mlx.Sigmoid(mlx.Astype(z, mlx.Float32))), outDtype)
 	}

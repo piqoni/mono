@@ -384,7 +384,7 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 			}
 		}
 		if profile && !firstTokAt.IsZero() {
-			e.logProfile(len(deltaTokens), firstTokAt.Sub(turnStart), len(genTokens), time.Since(firstTokAt), 0, 0, 0, 0, 0)
+			e.logProfile(len(deltaTokens), firstTokAt.Sub(turnStart), len(genTokens), time.Since(firstTokAt), 0, 0, profilePhases{})
 		}
 	}
 

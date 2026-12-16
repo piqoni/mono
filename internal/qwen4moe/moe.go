@@ -152,7 +152,7 @@ func (m *sparseMoE) Forward(ctx context.Context, x *mlx.Array, cfg *Config) *mlx
 	var indices, scores *mlx.Array
 	// Use shape-specialized compiled router on L==1 decode (constant [B, 1, E] shape);
 	// use eager ops on prefill chunks so arbitrary chunk tail lengths never retrace.
-	if L == 1 {
+	if L == 1 && useSubgraphCompile() {
 		if res, err := getCompiledMoERouter(topK).Compute(ctx, routerLogits, m.topKIdx); err == nil && len(res) == 2 {
 			indices, scores = res[0], res[1]
 		}
@@ -191,7 +191,7 @@ func (m *sparseMoE) Forward(ctx context.Context, x *mlx.Array, cfg *Config) *mlx
 		if gs.Dtype() != gateUpRaw.Dtype() {
 			gs = mlx.Astype(gs, gateUpRaw.Dtype())
 		}
-		if !doSort && L <= 8 {
+		if !doSort && L <= 8 && useSubgraphCompile() {
 			getCompiledMoECombine()
 			if res, err := moeSwiGLUScaledComp.Compute(ctx, gateUpRaw, gs); err == nil && len(res) == 1 {
 				act = res[0]
@@ -203,7 +203,7 @@ func (m *sparseMoE) Forward(ctx context.Context, x *mlx.Array, cfg *Config) *mlx
 			act = swiGLU(parts[0], parts[1])
 		}
 	} else {
-		if !doSort && L <= 8 {
+		if !doSort && L <= 8 && useSubgraphCompile() {
 			getCompiledMoECombine()
 			if res, err := moeSwiGLURawComp.Compute(ctx, gateUpRaw); err == nil && len(res) == 1 {
 				act = res[0]
@@ -240,8 +240,10 @@ func (m *sparseMoE) Forward(ctx context.Context, x *mlx.Array, cfg *Config) *mlx
 
 	shared := m.shared.Forward(x)
 	sharedGate := m.sharedGate.Forward(x)
-	if res, err := getCompiledMoECombine().Compute(ctx, diff, effScores, shared, sharedGate); err == nil && len(res) == 1 {
-		return res[0]
+	if useSubgraphCompile() {
+		if res, err := getCompiledMoECombine().Compute(ctx, diff, effScores, shared, sharedGate); err == nil && len(res) == 1 {
+			return res[0]
+		}
 	}
 	out := mlx.SumAxis(mlx.Multiply(diff, mlx.ExpandDims(effScores, -1)), 2, false)
 	return mlx.Add(out, mlx.Multiply(shared, mlx.Sigmoid(sharedGate)))

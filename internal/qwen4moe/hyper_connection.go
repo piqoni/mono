@@ -333,9 +333,12 @@ func (h *hyperConnection) Prepare(ctx context.Context, residual *mlx.Array, cfg 
 
 	count := h.countFor(down.Dtype())
 	var mixHidden *mlx.Array
-	if res, err := hcSiLUComp.Compute(ctx, down, count); err == nil && len(res) == 1 {
-		mixHidden = res[0]
-	} else {
+	if useSubgraphCompile() {
+		if res, err := hcSiLUComp.Compute(ctx, down, count); err == nil && len(res) == 1 {
+			mixHidden = res[0]
+		}
+	}
+	if mixHidden == nil {
 		mixHidden = silu(mlx.Divide(down, count))
 	}
 
@@ -343,9 +346,12 @@ func (h *hyperConnection) Prepare(ctx context.Context, residual *mlx.Array, cfg 
 	streams := mlx.Reshape(normed, B, L, int(cfg.HCCount), int(cfg.HiddenSize))
 
 	var branch *mlx.Array
-	if res, err := hcMixComp.Compute(ctx, streams, mix, count); err == nil && len(res) == 1 {
-		branch = res[0]
-	} else {
+	if useSubgraphCompile() {
+		if res, err := hcMixComp.Compute(ctx, streams, mix, count); err == nil && len(res) == 1 {
+			branch = res[0]
+		}
+	}
+	if branch == nil {
 		branch = mlx.Divide(mlx.SumAxis(mlx.Multiply(streams, mlx.Sigmoid(mix)), 2, false), count)
 	}
 	return branch, hyperConnectionState{residual: residual, normed: normed, inject: inject}
@@ -365,9 +371,12 @@ func (h *hyperConnection) Inject(ctx context.Context, state hyperConnectionState
 	residual := mlx.Reshape(state.residual, B, L, int(cfg.HCCount), int(cfg.HiddenSize))
 
 	var out *mlx.Array
-	if res, err := hcInjectComp.Compute(ctx, residual, branch, logits, count, two); err == nil && len(res) == 1 {
-		out = res[0]
-	} else {
+	if useSubgraphCompile() {
+		if res, err := hcInjectComp.Compute(ctx, residual, branch, logits, count, two); err == nil && len(res) == 1 {
+			out = res[0]
+		}
+	}
+	if out == nil {
 		weight := mlx.Multiply(mlx.Sigmoid(mlx.Divide(logits, count)), two)
 		update := mlx.Multiply(mlx.ExpandDims(weight, -1), mlx.ExpandDims(branch, -2))
 		out = mlx.Add(residual, update)

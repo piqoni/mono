@@ -226,8 +226,12 @@ func (a *fullAttention) Forward(ctx context.Context, x *mlx.Array, cache *layerC
 	}
 
 	out = mlx.Reshape(mlx.TransposeAxes(out, 0, 2, 1, 3), B, L, nHeads*headDim)
-	if res, err := getCompiledQSAOutGate().Compute(ctx, out, gate); err == nil && len(res) == 1 {
-		out = res[0]
+	if useSubgraphCompile() {
+		if res, err := getCompiledQSAOutGate().Compute(ctx, out, gate); err == nil && len(res) == 1 {
+			out = res[0]
+		} else {
+			out = mlx.Multiply(out, mlx.Sigmoid(gate))
+		}
 	} else {
 		out = mlx.Multiply(out, mlx.Sigmoid(gate))
 	}

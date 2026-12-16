@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/models"
 	"github.com/tmc/mlx-go/mlx"
@@ -56,7 +57,8 @@ func (m *Model) tryLoadMTP(weights map[string]*mlx.Array) (*MTPHead, error) {
 		return nil, err
 	}
 
-	draftHead := m.buildDraftHead()
+	// Match Ollama's Qwen4 MTP head: share the full-precision target lm_head for
+	// higher draft acceptance (avoids 4-bit quantization loss + ~250 MB extra RAM).
 	return &MTPHead{
 		embeddingNorm: embNorm,
 		hiddenNorm:    hidNorm,
@@ -64,7 +66,7 @@ func (m *Model) tryLoadMTP(weights map[string]*mlx.Array) (*MTPHead, error) {
 		fcHidden:      fcHid,
 		mixer:         mixer,
 		layer:         layer,
-		draftHead:     draftHead,
+		draftHead:     m.lmHead,
 	}, nil
 }
 
@@ -315,7 +317,16 @@ func (m *Model) VerifySpec(ctx context.Context, verifyTokens *mlx.Array, cache m
 			lc.specBaseOffset = lc.offset
 		}
 	}
-	inputIDsCPU := m.extractInputIDsCPU(verifyTokens)
+	initRuntimeFlags()
+	var inputIDsCPU []int32
+	if profileEnabled && len(m.hostPLE) > 0 {
+		tP := time.Now()
+		inputIDsCPU = m.extractInputIDsCPU(verifyTokens)
+		m.lastVerifyPLEWait = time.Since(tP)
+	} else {
+		m.lastVerifyPLEWait = 0
+		inputIDsCPU = m.extractInputIDsCPU(verifyTokens)
+	}
 	return m.forwardChunkFull(ctx, verifyTokens, inputIDsCPU, layerCaches, true, true, true)
 }
 

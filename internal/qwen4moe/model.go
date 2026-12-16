@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/models"
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/weightsource"
@@ -44,16 +46,47 @@ const (
 // Model implements models.LanguageModel, models.CacheBuilder, and models.MapWeightLoader
 // for the Qwen4-MoE family (including NVFP4 / MXFP4 / Affine / BF16 checkpoints).
 type Model struct {
-	cfg       *Config
-	modelCfg  *models.ModelConfig
-	ropeConst *ropeConstants
-	embed     *embeddingLayer
-	layers    []*Layer
-	outputMix *hyperConnection
-	lmHead    *linearLayer
-	mtp       *MTPHead
-	hostPLE   map[string]*hostPLETable
-	loaded    bool
+	cfg                *Config
+	modelCfg           *models.ModelConfig
+	ropeConst          *ropeConstants
+	embed              *embeddingLayer
+	layers             []*Layer
+	outputMix          *hyperConnection
+	lmHead             *linearLayer
+	mtp                *MTPHead
+	hostPLE            map[string]*hostPLETable
+	lastVerifyAsyncDur time.Duration
+	lastVerifyPLEWait  time.Duration
+	loaded             bool
+}
+
+var (
+	runtimeFlagsOnce  sync.Once
+	noSubgraphCompile bool
+	noAsyncEval       bool
+	profileEnabled    bool
+)
+
+func initRuntimeFlags() {
+	runtimeFlagsOnce.Do(func() {
+		noSubgraphCompile = os.Getenv("MONO_NO_COMPILE") == "1"
+		noAsyncEval = os.Getenv("MONO_NO_ASYNC_EVAL") == "1"
+		profileEnabled = os.Getenv("MONO_PROFILE") == "1"
+	})
+}
+
+func useSubgraphCompile() bool {
+	initRuntimeFlags()
+	return !noSubgraphCompile
+}
+
+// LastVerifyTimings returns the async-eval and host-PLE sync durations from the
+// most recent VerifySpec call when MONO_PROFILE=1 is enabled.
+func (m *Model) LastVerifyTimings() (asyncDur, pleWaitDur time.Duration) {
+	if m == nil {
+		return 0, 0
+	}
+	return m.lastVerifyAsyncDur, m.lastVerifyPLEWait
 }
 
 // Close releases any host-backed PLE mmap regions owned by the model.
@@ -390,6 +423,8 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 	// Only treat large non-speculative prefills as sync-chunked prefill; small verify
 	// batches (L <= 8) dispatch ahead with AsyncEval like decode!
 	isLargePrefill := L > 8 && !captureSpec
+	initRuntimeFlags()
+	var asyncDur time.Duration
 
 	emb := m.embed.Forward(inputs)
 	rope := newRopeTables(m.ropeConst, m.cfg, B, L, offset, emb.Dtype())
@@ -423,24 +458,36 @@ func (m *Model) forwardChunkFull(ctx context.Context, inputs *mlx.Array, inputID
 		}
 
 		// Commit layer groups to keep Metal command buffer peak memory low during large
-		// prefills, and overlap host build with GPU execution via AsyncEval during decode/verify.
+		// prefills (only needed when PLE is GPU-resident and memory is tight), and
+		// overlap host build with GPU execution via AsyncEval during decode/verify.
 		if (i+1)%layerEvalChunk == 0 && i+1 < len(m.layers) {
 			if isLargePrefill {
-				evalBuf = evalBuf[:0]
-				evalBuf = append(evalBuf, hidden)
-				startLayer := i + 1 - layerEvalChunk
-				for j := startLayer; j <= i; j++ {
-					if layerCaches != nil && layerCaches[j] != nil {
-						evalBuf = append(evalBuf, layerCaches[j].InnerState()...)
+				if len(m.hostPLE) == 0 {
+					evalBuf = evalBuf[:0]
+					evalBuf = append(evalBuf, hidden)
+					startLayer := i + 1 - layerEvalChunk
+					for j := startLayer; j <= i; j++ {
+						if layerCaches != nil && layerCaches[j] != nil {
+							evalBuf = append(evalBuf, layerCaches[j].InnerState()...)
+						}
+					}
+					if err := mlx.Eval(evalBuf...); err != nil {
+						panic(fmt.Errorf("qwen4moe: prefill eval layer %d: %w", i, err))
 					}
 				}
-				if err := mlx.Eval(evalBuf...); err != nil {
-					panic(fmt.Errorf("qwen4moe: prefill eval layer %d: %w", i, err))
+			} else if offset > 0 && !noAsyncEval {
+				if profileEnabled && captureSpec {
+					tA := time.Now()
+					_ = mlx.AsyncEval(hidden)
+					asyncDur += time.Since(tA)
+				} else {
+					_ = mlx.AsyncEval(hidden)
 				}
-			} else if offset > 0 {
-				_ = mlx.AsyncEval(hidden)
 			}
 		}
+	}
+	if captureSpec {
+		m.lastVerifyAsyncDur = asyncDur
 	}
 
 	multiHidden := hidden

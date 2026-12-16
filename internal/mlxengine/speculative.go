@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/models"
@@ -87,7 +88,7 @@ func (e *Engine) runSpeculativeDecode(
 	genTokens = append(genTokens, tok0)
 	if isEOSToken(tok0, params.eosTokens) {
 		if profile {
-			e.logProfile(len(deltaTokens), prefillDur, 1, 0, 0, 0, 0, 0, 0)
+			e.logProfile(len(deltaTokens), prefillDur, 1, 0, 0, 0, profilePhases{})
 		}
 		return genTokens, "stop", nil
 	}
@@ -108,7 +109,14 @@ func (e *Engine) runSpeculativeDecode(
 		defer invTempArr.Free()
 	}
 
-	draftDepth := 3
+	draftDepth := 2
+	fixedDepth := 0
+	if raw := os.Getenv("MONO_DRAFT_DEPTH"); raw != "" {
+		if n, convErr := strconv.Atoi(raw); convErr == nil && n >= 1 && n <= 8 {
+			draftDepth = n
+			fixedDepth = n
+		}
+	}
 	zeroStreak := 0
 	var heldLogits, heldAuxHidden *mlx.Array
 
@@ -116,13 +124,11 @@ func (e *Engine) runSpeculativeDecode(
 	var (
 		rounds        int
 		totalAccepted int
-		buildDur      time.Duration
-		evalDur       time.Duration
-		catchupDur    time.Duration
+		phases        profilePhases
 	)
 	if profile {
 		defer func() {
-			e.logProfile(len(deltaTokens), prefillDur, len(genTokens), time.Since(decodeStart), rounds, totalAccepted, buildDur, evalDur, catchupDur)
+			e.logProfile(len(deltaTokens), prefillDur, len(genTokens), time.Since(decodeStart), rounds, totalAccepted, phases)
 		}()
 	}
 
@@ -197,10 +203,28 @@ func (e *Engine) runSpeculativeDecode(
 		}
 
 		// 2b. Verify all K+1 tokens in ONE batched target forward pass.
+		var tVerify time.Time
+		if profile {
+			phases.draft += time.Since(t0)
+			tVerify = time.Now()
+		}
 		targetLogits, targetMultiHidden := sm.VerifySpec(ctx, verifyArr, e.cache)
 
 		if profile {
-			buildDur += time.Since(t0)
+			vTotal := time.Since(tVerify)
+			var vAsync, vPLE time.Duration
+			if vt, ok := any(e.model).(interface {
+				LastVerifyTimings() (time.Duration, time.Duration)
+			}); ok {
+				vAsync, vPLE = vt.LastVerifyTimings()
+			}
+			vOps := vTotal - vAsync - vPLE
+			if vOps < 0 {
+				vOps = 0
+			}
+			phases.verifyOps += vOps
+			phases.verifyAsync += vAsync
+			phases.pleWait += vPLE
 			t0 = time.Now()
 		}
 
@@ -294,7 +318,7 @@ func (e *Engine) runSpeculativeDecode(
 		}
 
 		if profile {
-			evalDur += time.Since(t0)
+			phases.eval += time.Since(t0)
 		}
 		totalAccepted += accepted
 
@@ -388,24 +412,26 @@ func (e *Engine) runSpeculativeDecode(
 		mlx.FlushFreeQueue()
 
 		if profile {
-			catchupDur += time.Since(t0)
+			phases.catchup += time.Since(t0)
 		}
 
 		if stoppedEarly {
 			return genTokens, finishReason, nil
 		}
 
-		// Adaptive draft depth: push up to 4 on high acceptance, pull back to 2 on misses.
-		if accepted == k && draftDepth < 4 {
-			draftDepth++
-			zeroStreak = 0
-		} else if accepted == 0 {
-			zeroStreak++
-			if zeroStreak >= 2 && draftDepth > 2 {
-				draftDepth--
+		// Adaptive draft depth in [1, 3] for MoE bandwidth efficiency (override with MONO_DRAFT_DEPTH).
+		if fixedDepth == 0 {
+			if accepted == k && draftDepth < 3 {
+				draftDepth++
+				zeroStreak = 0
+			} else if accepted == 0 {
+				zeroStreak++
+				if zeroStreak >= 2 && draftDepth > 1 {
+					draftDepth--
+				}
+			} else {
+				zeroStreak = 0
 			}
-		} else {
-			zeroStreak = 0
 		}
 		tok0 = nextTok
 	}
@@ -682,13 +708,22 @@ func sampleTokenID(ctx context.Context, logits *mlx.Array, temp, topP float64, t
 	return vals[0], nil
 }
 
+type profilePhases struct {
+	draft       time.Duration
+	pleWait     time.Duration
+	verifyOps   time.Duration
+	verifyAsync time.Duration
+	eval        time.Duration
+	catchup     time.Duration
+}
+
 func (e *Engine) logProfile(
 	promptToks int,
 	prefillDur time.Duration,
 	genToks int,
 	decodeDur time.Duration,
 	rounds, totalAccepted int,
-	buildDur, evalDur, catchupDur time.Duration,
+	ph profilePhases,
 ) {
 	pleMode := "n/a"
 	if pm, ok := any(e.model).(interface{ PLEMode() string }); ok {
@@ -711,12 +746,21 @@ func (e *Engine) logProfile(
 		avgAccept = float64(totalAccepted) / float64(rounds)
 	}
 	activeGB := float64(mlx.GetActiveMemory()) / (1024 * 1024 * 1024)
+	devInfoStr := ""
+	if mlx.Metal.IsAvailable() {
+		if info, err := mlx.Metal.DeviceInfo(); err == nil {
+			maxGB := float64(info.MaxRecommendedWorkingSetSize) / (1024 * 1024 * 1024)
+			devInfoStr = fmt.Sprintf(" max=%.1fGB (%s)", maxGB, info.Architecture)
+		}
+	}
 	fmt.Fprintf(os.Stderr,
-		"\n[mono profile] prefill: %d tok in %s (%.1f tok/s) | decode: %d tok in %s (%.1f tok/s) | mtp: %d rounds, avg_accept=%.2f (%.2f tok/round) | phases: build=%s eval=%s catchup=%s | ple=%s active=%.2fGB\n",
+		"\n[mono profile] prefill: %d tok in %s (%.1f tok/s) | decode: %d tok in %s (%.1f tok/s) | mtp: %d rounds, avg_accept=%.2f (%.2f tok/round) | phases: draft=%s ple=%s v_ops=%s v_async=%s eval=%s catchup=%s | ple=%s active=%.2fGB%s\n",
 		promptToks, prefillDur.Round(time.Millisecond), prefillTPS,
 		decodeToks, decodeDur.Round(time.Millisecond), decodeTPS,
 		rounds, avgAccept, avgAccept+1.0,
-		buildDur.Round(time.Millisecond), evalDur.Round(time.Millisecond), catchupDur.Round(time.Millisecond),
-		pleMode, activeGB,
+		ph.draft.Round(time.Millisecond), ph.pleWait.Round(time.Millisecond),
+		ph.verifyOps.Round(time.Millisecond), ph.verifyAsync.Round(time.Millisecond),
+		ph.eval.Round(time.Millisecond), ph.catchup.Round(time.Millisecond),
+		pleMode, activeGB, devInfoStr,
 	)
 }

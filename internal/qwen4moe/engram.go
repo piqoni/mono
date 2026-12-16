@@ -384,11 +384,13 @@ func (p *PLE) Forward(ctx context.Context, hidden, inputIDs *mlx.Array, inputIDs
 		eps = mlx.Astype(eps, key.Dtype())
 	}
 	valProj := p.valueProj.Forward(emb)
-	res, err := getCompiledPLEGate().Compute(ctx, key, query, invSqrtH, eps, valProj)
 	var value *mlx.Array
-	if err == nil && len(res) == 1 {
-		value = res[0]
-	} else {
+	if useSubgraphCompile() {
+		if res, err := getCompiledPLEGate().Compute(ctx, key, query, invSqrtH, eps, valProj); err == nil && len(res) == 1 {
+			value = res[0]
+		}
+	}
+	if value == nil {
 		gate := mlx.Multiply(mlx.SumAxis(mlx.Multiply(key, query), -1, false), invSqrtH)
 		gate = mlx.Multiply(mlx.Sqrt(mlx.Maximum(mlx.Abs(gate), eps)), mlx.Sign(gate))
 		gate = mlx.ExpandDims(mlx.Sigmoid(gate), -1)
