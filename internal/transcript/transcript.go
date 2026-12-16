@@ -72,6 +72,114 @@ func Open(sessionsDir, sessionID string) (*Store, []api.Message, error) {
 	return s, []api.Message{}, nil
 }
 
+// SessionSummary describes a saved session on disk for --resume and /sessions.
+type SessionSummary struct {
+	ID           string
+	ModTime      time.Time
+	MessageCount int
+	Preview      string
+}
+
+// ListSessions returns saved sessions inside sessionsDir sorted newest-first.
+// If limit > 0, at most limit entries are returned.
+func ListSessions(sessionsDir string, limit int) ([]SessionSummary, error) {
+	entries, err := os.ReadDir(sessionsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []SessionSummary
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		tp := filepath.Join(sessionsDir, e.Name(), "transcript.json")
+		info, err := os.Stat(tp)
+		if err != nil {
+			continue
+		}
+		sum := SessionSummary{
+			ID:      e.Name(),
+			ModTime: info.ModTime(),
+		}
+		if data, rErr := os.ReadFile(tp); rErr == nil {
+			if msgs, pErr := parseAndValidate(data); pErr == nil {
+				sum.MessageCount = len(msgs)
+				for i := len(msgs) - 1; i >= 0; i-- {
+					if msgs[i].Role == "user" && strings.TrimSpace(msgs[i].Content) != "" {
+						sum.Preview = oneLinePreview(msgs[i].Content, 64)
+						break
+					}
+				}
+			}
+		}
+		out = append(out, sum)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ModTime.After(out[j].ModTime)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ResolveSessionID resolves an empty query to the latest session, or matches an exact
+// session ID or unique prefix/suffix inside sessionsDir.
+func ResolveSessionID(sessionsDir, query string) (string, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		id, err := LatestSessionID(sessionsDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("no saved sessions found in %s", sessionsDir)
+			}
+			return "", err
+		}
+		return id, nil
+	}
+	if strings.ContainsAny(q, `/\`) || q == "." || q == ".." {
+		return "", fmt.Errorf("invalid session id %q", q)
+	}
+	exactPath := filepath.Join(sessionsDir, q, "transcript.json")
+	if _, err := os.Stat(exactPath); err == nil {
+		return q, nil
+	}
+
+	sessions, err := ListSessions(sessionsDir, 0)
+	if err != nil {
+		return "", err
+	}
+	var matches []string
+	for _, s := range sessions {
+		if strings.HasPrefix(s.ID, q) || strings.HasSuffix(s.ID, q) {
+			matches = append(matches, s.ID)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return "", fmt.Errorf("session %q not found in %s (run --sessions or /sessions to list saved sessions)", q, sessionsDir)
+	default:
+		return "", fmt.Errorf("session %q is ambiguous; matches: %s", q, strings.Join(matches, ", "))
+	}
+}
+
+func oneLinePreview(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
 // LatestSessionID returns the most recently modified session directory inside sessionsDir.
 func LatestSessionID(sessionsDir string) (string, error) {
 	entries, err := os.ReadDir(sessionsDir)

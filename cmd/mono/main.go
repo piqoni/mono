@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,6 +40,8 @@ func main() {
 }
 
 func run(args []string) error {
+	filteredArgs, resumeFlag, resumeTarget := parseResumeArg(args)
+
 	fs := flag.NewFlagSet("mono", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 
@@ -47,6 +50,7 @@ func run(args []string) error {
 		initConfig      bool
 		printConfig     bool
 		listModels      bool
+		listSessions    bool
 		resolveModel    bool
 		showVersion     bool
 		promptFlag      string
@@ -62,6 +66,7 @@ func run(args []string) error {
 		tempFlag        string
 		shellFlag       string
 		thinkingFlag    string
+		markdownFlag    string
 		confirmFlag     bool
 		sessionsDir     string
 	)
@@ -70,11 +75,12 @@ func run(args []string) error {
 	fs.BoolVar(&initConfig, "init-config", false, "Write starter ~/.mono/agent/settings.json and exit")
 	fs.BoolVar(&printConfig, "print-config", false, "Print effective configuration and exit")
 	fs.BoolVar(&listModels, "list-models", false, "List locally downloaded Ollama models and exit")
+	fs.BoolVar(&listSessions, "sessions", false, "List saved sessions and exit")
 	fs.BoolVar(&resolveModel, "resolve-model", false, "Resolve local model files without loading weights and exit")
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
 	fs.StringVar(&promptFlag, "p", "", "Run a single prompt non-interactively and exit")
-	fs.StringVar(&sessionFlag, "session", "", "Use or resume a specific session ID")
-	fs.BoolVar(&continueLast, "continue", false, "Resume the most recent session")
+	fs.StringVar(&sessionFlag, "session", "", "Use or create a specific session ID")
+	fs.BoolVar(&continueLast, "continue", false, "Resume the most recent session (alias for --resume)")
 	fs.StringVar(&modelFlag, "model", "", "Ollama model tag or local directory/GGUF path (default qwen4:35b-a3b-nvfp4)")
 	fs.StringVar(&ollamaModelsDir, "ollama-models", "", "Ollama models directory (default $OLLAMA_MODELS or ~/.ollama/models)")
 	fs.StringVar(&modelCacheDir, "model-cache", "", "Directory for zero-copy symlink views of Ollama blobs (default ~/.mono/cache/models)")
@@ -85,16 +91,18 @@ func run(args []string) error {
 	fs.StringVar(&tempFlag, "temperature", "", "Optional sampling temperature")
 	fs.StringVar(&shellFlag, "shell", "", "Shell binary for the bash tool")
 	fs.StringVar(&thinkingFlag, "show-thinking", "", "Show thinking trace (true|false)")
+	fs.StringVar(&markdownFlag, "markdown", "", "Render terminal markdown on TTY (true|false, default auto)")
 	fs.BoolVar(&confirmFlag, "confirm", false, "Prompt for confirmation before executing each bash command")
 	fs.StringVar(&sessionsDir, "sessions-dir", "", "Directory for session transcripts (default ~/.mono/sessions)")
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "mono %s — minimal air-gapped in-process Go MLX agent harness (FreeHand-style)\n\n", version)
 		fmt.Fprintf(os.Stderr, "Usage:\n  mono [flags] [prompt]\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "  --resume [session_id]\n    \tResume the latest session, or a specific saved session ID (exact or unique prefix/suffix)\n")
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(filteredArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
@@ -203,6 +211,25 @@ func run(args []string) error {
 		return nil
 	}
 
+	if listSessions {
+		sessions, err := transcript.ListSessions(cfg.SessionsDir, 25)
+		if err != nil {
+			return err
+		}
+		if len(sessions) == 0 {
+			fmt.Fprintf(os.Stderr, "no saved sessions found in %s\n", cfg.SessionsDir)
+			return nil
+		}
+		for _, s := range sessions {
+			preview := s.Preview
+			if preview == "" {
+				preview = "(empty)"
+			}
+			fmt.Printf("%s  %3d msgs  %s  %s\n", s.ID, s.MessageCount, s.ModTime.Format("2006-01-02 15:04"), preview)
+		}
+		return nil
+	}
+
 	if resolveModel {
 		resolved, err := ollamastore.Resolve(cfg.Model, cfg.OllamaModelsDir, cfg.ModelCacheDir)
 		if err != nil {
@@ -219,7 +246,13 @@ func run(args []string) error {
 	}
 
 	sessionID := sessionFlag
-	if continueLast && sessionID == "" {
+	if resumeFlag {
+		resolvedID, rErr := transcript.ResolveSessionID(cfg.SessionsDir, resumeTarget)
+		if rErr != nil {
+			return rErr
+		}
+		sessionID = resolvedID
+	} else if continueLast && sessionID == "" {
 		latest, err := transcript.LatestSessionID(cfg.SessionsDir)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -237,6 +270,13 @@ func run(args []string) error {
 
 	stdinReader := bufio.NewReader(os.Stdin)
 	term := ui.NewTerminal(os.Stdout, os.Stderr, stdinReader, cfg.ThinkingEnabled())
+	if setFlags["markdown"] {
+		b, bErr := strconv.ParseBool(strings.TrimSpace(markdownFlag))
+		if bErr != nil {
+			return fmt.Errorf("invalid --markdown %q: %w", markdownFlag, bErr)
+		}
+		term.Markdown = b
+	}
 
 	term.PrintInfo("loading local model %s via Go MLX (offline)...", cfg.Model)
 	loadStart := time.Now()
@@ -317,13 +357,20 @@ func runREPL(ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal, r
 	}
 	term.PrintInfo("session: %s | transcript: %s", ag.Store.SessionID, ag.Store.Path)
 	if len(ag.Messages) > 0 {
-		term.PrintInfo("resumed %d messages", len(ag.Messages))
+		printResumedPreview(term, ag.Messages)
 	}
-	term.PrintInfo("type /help for commands, Ctrl-C to interrupt a turn, Ctrl-D or /quit to exit")
+	term.PrintInfo("type /help for commands, Esc or Ctrl-C to interrupt a turn, Ctrl-D or /quit to exit")
+
+	printResumeHint := func() {
+		if len(ag.Messages) > 0 {
+			term.PrintInfo("session saved: %s — resume with: mono --resume %s (or mono --resume)", ag.Store.SessionID, ag.Store.SessionID)
+		}
+	}
 
 	var (
-		mu           sync.Mutex
-		activeCancel context.CancelFunc
+		mu              sync.Mutex
+		activeCancel    context.CancelFunc
+		interruptReason atomic.Int32 // 1=ctrl-c, 2=esc
 	)
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -335,13 +382,14 @@ func runREPL(ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal, r
 			cancel := activeCancel
 			mu.Unlock()
 			if cancel != nil {
-				fmt.Fprintln(os.Stderr)
-				term.PrintInfo("interrupting current turn...")
+				interruptReason.CompareAndSwap(0, 1)
 				cancel()
 			} else if sig == syscall.SIGTERM {
+				printResumeHint()
 				os.Exit(0)
 			} else {
 				fmt.Fprintln(os.Stderr)
+				printResumeHint()
 				os.Exit(0)
 			}
 		}
@@ -353,6 +401,7 @@ func runREPL(ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal, r
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				fmt.Fprintln(os.Stderr)
+				printResumeHint()
 				return nil
 			}
 			return err
@@ -365,6 +414,7 @@ func runREPL(ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal, r
 		if strings.HasPrefix(input, "/") {
 			quit, handled := handleSlashCommand(input, ag, enginePtr, term)
 			if quit {
+				printResumeHint()
 				return nil
 			}
 			if handled {
@@ -373,11 +423,21 @@ func runREPL(ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal, r
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
+		interruptReason.Store(0)
 		mu.Lock()
 		activeCancel = cancel
 		mu.Unlock()
 
+		escWatcher := ui.StartEscapeWatcher(os.Stdin, func() {
+			interruptReason.CompareAndSwap(0, 2)
+			cancel()
+		})
+		term.SetEscapeWatcher(escWatcher)
+
 		stepErr := ag.Step(ctx, input)
+
+		term.SetEscapeWatcher(nil)
+		escWatcher.Stop()
 
 		mu.Lock()
 		activeCancel = nil
@@ -386,7 +446,12 @@ func runREPL(ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal, r
 
 		if stepErr != nil {
 			if errors.Is(stepErr, context.Canceled) {
-				term.PrintInfo("turn canceled")
+				term.OnInterrupted()
+				if interruptReason.Load() == 2 {
+					term.PrintInfo("interrupted (Esc) — enter your next prompt")
+				} else {
+					term.PrintInfo("interrupted (Ctrl-C) — enter your next prompt")
+				}
 			} else {
 				term.PrintError("error: %v", stepErr)
 			}
@@ -440,6 +505,9 @@ func handleSlashCommand(input string, ag *agent.Agent, enginePtr **mlxengine.Eng
 		term.PrintInfo("  /model <tag-or-path>         load a different local model into MLX")
 		term.PrintInfo("  /effort <level|default>      set thinking effort (off|none|low|medium|high|xhigh|default)")
 		term.PrintInfo("  /thinking [on|off]           toggle displaying reasoning traces")
+		term.PrintInfo("  /markdown [on|off]           toggle terminal markdown rendering")
+		term.PrintInfo("  /sessions                    list saved sessions")
+		term.PrintInfo("  /resume [session_id]         switch to the latest or specified saved session")
 		term.PrintInfo("  /transcript                  show transcript.json path and message count")
 		term.PrintInfo("  /new                         start a fresh session and reset KV cache")
 		term.PrintInfo("  /quit                        exit mono")
@@ -534,6 +602,69 @@ func handleSlashCommand(input string, ag *agent.Agent, enginePtr **mlxengine.Eng
 		}
 		term.PrintInfo("show_thinking: %s", state)
 		return false, true
+	case "/markdown":
+		if arg == "" {
+			term.Markdown = !term.Markdown
+		} else {
+			switch strings.ToLower(arg) {
+			case "on", "true", "1":
+				term.Markdown = true
+			case "off", "false", "0":
+				term.Markdown = false
+			default:
+				term.PrintError("usage: /markdown [on|off]")
+				return false, true
+			}
+		}
+		state := "off"
+		if term.Markdown {
+			state = "on"
+		}
+		term.PrintInfo("markdown: %s", state)
+		return false, true
+	case "/sessions":
+		sessions, err := transcript.ListSessions(ag.Config.SessionsDir, 15)
+		if err != nil {
+			term.PrintError("list sessions failed: %v", err)
+			return false, true
+		}
+		if len(sessions) == 0 {
+			term.PrintInfo("no saved sessions in %s", ag.Config.SessionsDir)
+			return false, true
+		}
+		for _, s := range sessions {
+			mark := "  "
+			if s.ID == ag.Store.SessionID {
+				mark = "* "
+			}
+			preview := s.Preview
+			if preview == "" {
+				preview = "(empty)"
+			}
+			term.PrintInfo("%s%s  (%d msgs, %s)  %s", mark, s.ID, s.MessageCount, s.ModTime.Format("2006-01-02 15:04"), preview)
+		}
+		return false, true
+	case "/resume":
+		targetID, err := transcript.ResolveSessionID(ag.Config.SessionsDir, arg)
+		if err != nil {
+			term.PrintError("resume failed: %v", err)
+			return false, true
+		}
+		store, msgs, err := transcript.Open(ag.Config.SessionsDir, targetID)
+		if err != nil {
+			term.PrintError("open session %s failed: %v", targetID, err)
+			return false, true
+		}
+		(*enginePtr).ResetCache()
+		ag.Store = store
+		ag.Messages = msgs
+		ag.Meter = agent.NewMeter(ag.Config.ContextWindow)
+		ag.Runner.OverflowDir = store.SessionDir
+		term.PrintInfo("resumed session: %s | transcript: %s", store.SessionID, store.Path)
+		if len(msgs) > 0 {
+			printResumedPreview(term, msgs)
+		}
+		return false, true
 	case "/transcript":
 		term.PrintInfo("%s (%d messages, ~%d tok)", ag.Store.Path, len(ag.Messages), transcript.EstimateTokens(ag.Messages))
 		return false, true
@@ -561,4 +692,67 @@ func isTerminal(f *os.File) bool {
 		return false
 	}
 	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+// parseResumeArg extracts --resume [session_id] (or --resume=<session_id>) before
+// Go's standard flag.FlagSet parses args, because flag.FlagSet does not natively
+// support flags with optional values.
+func parseResumeArg(args []string) (filtered []string, resume bool, target string) {
+	filtered = make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			filtered = append(filtered, args[i:]...)
+			break
+		}
+		if a == "--resume" || a == "-resume" {
+			resume = true
+			if i+1 < len(args) && looksLikeSessionArg(args[i+1]) {
+				target = args[i+1]
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--resume=") {
+			resume = true
+			target = strings.TrimSpace(strings.TrimPrefix(a, "--resume="))
+			continue
+		}
+		if strings.HasPrefix(a, "-resume=") {
+			resume = true
+			target = strings.TrimSpace(strings.TrimPrefix(a, "-resume="))
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	return filtered, resume, target
+}
+
+func looksLikeSessionArg(s string) bool {
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	if strings.ContainsAny(s, " \t\r\n/\\") {
+		return false
+	}
+	return true
+}
+
+func printResumedPreview(term *ui.Terminal, msgs []api.Message) {
+	term.PrintInfo("resumed %d messages:", len(msgs))
+	start := len(msgs) - 2
+	if start < 0 {
+		start = 0
+	}
+	for _, m := range msgs[start:] {
+		text := strings.Join(strings.Fields(m.Content), " ")
+		if text == "" && len(m.ToolCalls) > 0 {
+			text = fmt.Sprintf("[%d tool call(s)]", len(m.ToolCalls))
+		}
+		runes := []rune(text)
+		if len(runes) > 90 {
+			text = string(runes[:89]) + "…"
+		}
+		term.PrintInfo("  %s: %s", m.Role, text)
+	}
 }

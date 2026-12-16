@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"mono/internal/api"
 )
@@ -104,5 +105,53 @@ func TestInvalidModelEditRollsBack(t *testing.T) {
 	_, edited, warn = store.SyncAfterTool(orig)
 	if edited || !strings.Contains(warn, "missing_id") {
 		t.Fatalf("expected orphan tool_call_id rejection, got edited=%v warn=%q", edited, warn)
+	}
+}
+
+func TestListAndResolveSessions(t *testing.T) {
+	dir := t.TempDir()
+	s1, _, err := Open(dir, "20261216-100000-aaa111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Save([]api.Message{{Role: "user", Content: "first session prompt"}}); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(s1.Path, old, old)
+
+	s2, _, err := Open(dir, "20261216-110000-bbb222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Save([]api.Message{{Role: "user", Content: "second session prompt"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := ListSessions(dir, 10)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListSessions = %+v, %v", list, err)
+	}
+	if list[0].ID != "20261216-110000-bbb222" || list[0].Preview != "second session prompt" {
+		t.Fatalf("unexpected newest session: %+v", list[0])
+	}
+
+	// Empty query -> latest
+	id, err := ResolveSessionID(dir, "")
+	if err != nil || id != "20261216-110000-bbb222" {
+		t.Fatalf("ResolveSessionID('') = %q, %v", id, err)
+	}
+	// Unique suffix match
+	id, err = ResolveSessionID(dir, "aaa111")
+	if err != nil || id != "20261216-100000-aaa111" {
+		t.Fatalf("ResolveSessionID('aaa111') = %q, %v", id, err)
+	}
+	// Ambiguous prefix
+	if _, err := ResolveSessionID(dir, "20261216"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous error, got %v", err)
+	}
+	// Missing session
+	if _, err := ResolveSessionID(dir, "doesnotexist"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected not found error, got %v", err)
 	}
 }

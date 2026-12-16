@@ -28,21 +28,33 @@ type Terminal struct {
 	In           *bufio.Reader
 	ShowThinking bool
 	Color        bool
+	Markdown     bool
 
 	inThinking   bool
 	printedText  bool
 	thinkingOpen bool
+	md           *MarkdownStream
+	escWatcher   *EscapeWatcher
 }
 
 // NewTerminal constructs a Terminal observer.
 func NewTerminal(out, errOut io.Writer, in *bufio.Reader, showThinking bool) *Terminal {
+	color := shouldUseColor(out)
 	return &Terminal{
 		Out:          out,
 		Err:          errOut,
 		In:           in,
 		ShowThinking: showThinking,
-		Color:        shouldUseColor(out),
+		Color:        color,
+		Markdown:     color,
+		md:           NewMarkdownStream(out),
 	}
+}
+
+// SetEscapeWatcher registers the active turn's EscapeWatcher so interactive
+// prompts like ConfirmToolCall can pause raw-mode watching cleanly.
+func (t *Terminal) SetEscapeWatcher(w *EscapeWatcher) {
+	t.escWatcher = w
 }
 
 func shouldUseColor(w io.Writer) bool {
@@ -74,6 +86,9 @@ func (t *Terminal) OnTurnStart(_ int) {
 	t.inThinking = false
 	t.printedText = false
 	t.thinkingOpen = false
+	if t.md != nil {
+		t.md.Reset()
+	}
 }
 
 func (t *Terminal) OnThinking(delta string) {
@@ -97,6 +112,10 @@ func (t *Terminal) OnContent(delta string) {
 		t.inThinking = false
 	}
 	t.printedText = true
+	if t.Markdown && t.md != nil {
+		t.md.Write(delta)
+		return
+	}
 	fmt.Fprint(t.Out, delta)
 }
 
@@ -105,7 +124,27 @@ func (t *Terminal) OnAssistantDone(thinking, content string) {
 		fmt.Fprintln(t.Err)
 		t.inThinking = false
 	}
+	if t.Markdown && t.md != nil {
+		t.md.Flush()
+		return
+	}
 	if t.printedText && !strings.HasSuffix(content, "\n") {
+		fmt.Fprintln(t.Out)
+	}
+}
+
+// OnInterrupted cleanly flushes any open thinking or buffered markdown line
+// when the user interrupts a turn via Escape or Ctrl-C.
+func (t *Terminal) OnInterrupted() {
+	if t.inThinking {
+		fmt.Fprintln(t.Err)
+		t.inThinking = false
+	}
+	if t.Markdown && t.md != nil {
+		t.md.Flush()
+		return
+	}
+	if t.printedText {
 		fmt.Fprintln(t.Out)
 	}
 }
@@ -119,6 +158,10 @@ func (t *Terminal) OnToolCall(command string, timeoutS int) {
 func (t *Terminal) ConfirmToolCall(command string) bool {
 	if t.In == nil {
 		return false
+	}
+	if t.escWatcher != nil {
+		t.escWatcher.Pause()
+		defer t.escWatcher.Resume()
 	}
 	fmt.Fprintf(t.Err, "%s ", t.style(ansiYellow, "Run command? [y/N]:"))
 	line, err := t.In.ReadString('\n')
