@@ -33,6 +33,8 @@ func getCompiledMoERouter(topK int) *mlxcompile.Compiled {
 	if c, ok := moeRouterByTopK[topK]; ok {
 		return c
 	}
+	// Shape-specialized compile (WithShapeless(false)) for L==1 decode: Argpartition +
+	// TakeAxis cannot be compiled shapelessly in MLX because output shapes depend on L.
 	c := mlxcompile.Func(func(_ context.Context, in ...*mlx.Array) ([]*mlx.Array, error) {
 		logits, topKIdx := in[0], in[1]
 		probs := mlx.SoftmaxAxis(logits, -1, true)
@@ -41,7 +43,7 @@ func getCompiledMoERouter(topK int) *mlxcompile.Compiled {
 		scores := mlx.TakeAlongAxis(probs, indices, -1)
 		scores = mlx.Divide(scores, mlx.SumAxis(scores, -1, true))
 		return []*mlx.Array{indices, scores}, nil
-	}, mlxcompile.WithShapeless(true))
+	}, mlxcompile.WithShapeless(false))
 	moeRouterByTopK[topK] = c
 	return c
 }
@@ -131,9 +133,14 @@ func (m *sparseMoE) Forward(ctx context.Context, x *mlx.Array, cfg *Config) *mlx
 
 	routerLogits := m.gate.Forward(x)
 	var indices, scores *mlx.Array
-	if res, err := getCompiledMoERouter(topK).Compute(ctx, routerLogits, m.topKIdx); err == nil && len(res) == 2 {
-		indices, scores = res[0], res[1]
-	} else {
+	// Use shape-specialized compiled router on L==1 decode (constant [B, 1, E] shape);
+	// use eager ops on prefill chunks so arbitrary chunk tail lengths never retrace.
+	if L == 1 {
+		if res, err := getCompiledMoERouter(topK).Compute(ctx, routerLogits, m.topKIdx); err == nil && len(res) == 2 {
+			indices, scores = res[0], res[1]
+		}
+	}
+	if indices == nil {
 		probs := mlx.SoftmaxAxis(routerLogits, -1, true)
 		part := mlx.ArgpartitionAxis(mlx.Negative(probs), int32(topK-1), -1)
 		indices = mlx.Slice(part, []int{0, 0, 0}, []int{B, L, topK}, []int{1, 1, 1})
