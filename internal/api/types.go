@@ -5,6 +5,7 @@ package api
 type Message struct {
 	Role       string     `json:"role"`
 	Content    string     `json:"content"`
+	Thinking   string     `json:"-"` // kept in memory for Qwen4 preserve_thinking & prefix-cache reuse
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 }

@@ -58,7 +58,7 @@ func TestMarkdownStreamBlocksAndInline(t *testing.T) {
 	if !strings.Contains(out, ansiItalic+"italic"+ansiReset) {
 		t.Errorf("italic not styled")
 	}
-	if !strings.Contains(out, ansiCodeBg+"code_with_*stars*"+ansiReset) {
+	if !strings.Contains(out, ansiInlineCode+"code_with_*stars*"+ansiReset) {
 		t.Errorf("inline code mangled stars")
 	}
 	if !strings.Contains(out, "snake_case_var") {

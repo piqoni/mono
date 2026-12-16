@@ -12,9 +12,8 @@ const (
 	ansiUnderline = "\x1b[4m"
 	ansiStrike    = "\x1b[9m"
 	ansiBlue      = "\x1b[34m"
-	ansiMagenta   = "\x1b[35m"
 	ansiBrightCyn = "\x1b[96m"
-	ansiCodeBg    = "\x1b[38;5;222m" // warm soft gold for inline & block code
+	ansiInlineCode = ansiCyan // uses terminal palette cyan instead of hardcoded 256-color yellow
 )
 
 // MarkdownStream renders streaming Markdown into clean ANSI-styled terminal output
@@ -114,7 +113,7 @@ func (m *MarkdownStream) renderLine(line string) string {
 	}
 
 	if m.inCode {
-		return ansiDim + "│ " + ansiReset + ansiCodeBg + line + ansiReset
+		return ansiDim + "│ " + ansiReset + line
 	}
 
 	// 2. Blank line resets table state.
@@ -376,7 +375,7 @@ func renderInline(s string) string {
 				if ticks > 1 && len(code) >= 2 && code[0] == ' ' && code[len(code)-1] == ' ' {
 					code = code[1 : len(code)-1]
 				}
-				b.WriteString(ansiCodeBg)
+				b.WriteString(ansiInlineCode)
 				b.WriteString(code)
 				b.WriteString(ansiReset)
 				i += ticks + end + ticks

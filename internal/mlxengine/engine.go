@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -176,7 +175,7 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 		return nil, errors.New("mlx engine is closed")
 	}
 
-	tokens, err := renderChatTokens(e.tokenizer, req.Messages, req.Tools, req.ReasoningEffort)
+	tokens, startsInThinking, err := e.renderPromptTokens(req.Messages, req.Tools, req.ReasoningEffort)
 	if err != nil {
 		return nil, fmt.Errorf("render chat template: %w", err)
 	}
@@ -255,19 +254,11 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 		modelPath = e.resolved.Path
 	}
 	detok := mlxlm.NewStreamingDetokenizer(e.tokenizer, modelPath)
-
-	// Detect if the chat template pre-opened <think> at the end of the prompt.
-	startsInThinking := promptEndsWithOpenThink(e.tokenizer, tokens)
-	thinkSplitter := decode.NewThinkingSplitter(startsInThinking)
-	var toolStream *toolgrammar.StreamParser
-	if len(req.Tools) > 0 {
-		toolStream = toolgrammar.NewStreamParser()
-	}
+	outParser := newStreamOutputParser(startsInThinking, req.Tools)
 
 	var (
 		thinkingBuf  strings.Builder
 		contentBuf   strings.Builder
-		rawNonThink  strings.Builder
 		genTokens    []int32
 		finishReason = "stop"
 	)
@@ -278,28 +269,17 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 		if chunk == "" {
 			return
 		}
-		for _, seg := range thinkSplitter.Split(chunk) {
-			if seg.Type == decode.ContentTypeThinking {
-				thinkingBuf.WriteString(seg.Text)
-				if cb.OnThinking != nil {
-					cb.OnThinking(seg.Text)
-				}
-			} else {
-				rawNonThink.WriteString(seg.Text)
-				if toolStream != nil {
-					_, outText := toolStream.Feed(seg.Text)
-					if outText != "" {
-						contentBuf.WriteString(outText)
-						if cb.OnContent != nil {
-							cb.OnContent(outText)
-						}
-					}
-				} else {
-					contentBuf.WriteString(seg.Text)
-					if cb.OnContent != nil {
-						cb.OnContent(seg.Text)
-					}
-				}
+		tDelta, cDelta := outParser.Feed(chunk)
+		if tDelta != "" {
+			thinkingBuf.WriteString(tDelta)
+			if cb.OnThinking != nil {
+				cb.OnThinking(tDelta)
+			}
+		}
+		if cDelta != "" {
+			contentBuf.WriteString(cDelta)
+			if cb.OnContent != nil {
+				cb.OnContent(cDelta)
 			}
 		}
 	}
@@ -399,12 +379,17 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 		return nil, ctx.Err()
 	}
 
-	if toolStream != nil {
-		_, remText := toolStream.Flush()
-		if remText != "" {
-			contentBuf.WriteString(remText)
+	if tRem, cRem := outParser.Flush(); tRem != "" || cRem != "" {
+		if tRem != "" {
+			thinkingBuf.WriteString(tRem)
+			if cb.OnThinking != nil {
+				cb.OnThinking(tRem)
+			}
+		}
+		if cRem != "" {
+			contentBuf.WriteString(cRem)
 			if cb.OnContent != nil {
-				cb.OnContent(remText)
+				cb.OnContent(cRem)
 			}
 		}
 	}
@@ -419,37 +404,23 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 		e.cachedTokens = nextCached
 	}
 
-	// Assemble tool calls from toolgrammar stream parser, plus fallback parser for
-	// Qwen XML-style <tool_call><function=name><parameter=k>v</parameter></function></tool_call>.
-	var parsedCalls []api.ToolCall
+	parsedCalls := outParser.Calls()
 	finalContent := strings.TrimSpace(contentBuf.String())
-	if len(req.Tools) > 0 {
-		var rawCalls []*toolgrammar.Call
-		if toolStream != nil {
-			rawCalls = toolStream.AllCalls()
-		}
-		parsedCalls = convertToolCalls(rawCalls)
-		if len(parsedCalls) == 0 {
-			xmlCalls, stripped := parseQwenXMLToolCalls(rawNonThink.String())
-			if len(xmlCalls) > 0 {
-				parsedCalls = xmlCalls
-				finalContent = strings.TrimSpace(stripped)
-			}
-		}
-	}
 	if len(parsedCalls) > 0 {
 		finishReason = "tool_calls"
 	}
 
 	promptTokCount := len(tokens)
 	compTokCount := len(genTokens)
+	thinkingText := thinkingBuf.String()
 	return &api.ChatResponse{
 		Message: api.Message{
 			Role:      "assistant",
 			Content:   finalContent,
+			Thinking:  thinkingText,
 			ToolCalls: parsedCalls,
 		},
-		Thinking:     thinkingBuf.String(),
+		Thinking:     thinkingText,
 		FinishReason: finishReason,
 		Usage: &api.Usage{
 			PromptTokens:     promptTokCount,
@@ -457,6 +428,25 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 			TotalTokens:      promptTokCount + compTokCount,
 		},
 	}, nil
+}
+
+func (e *Engine) renderPromptTokens(msgs []api.Message, tools []api.ToolDefinition, effort string) ([]int32, bool, error) {
+	if isQwen4Model(e.model, e.resolved) {
+		prompt, err := renderQwen4ChatPrompt(msgs, tools, effort)
+		if err != nil {
+			return nil, false, err
+		}
+		tokens, err := encodePromptTokens(e.tokenizer, prompt)
+		if err != nil {
+			return nil, false, err
+		}
+		return tokens, qwen4ReasoningEffort(effort) != "off", nil
+	}
+	tokens, err := renderChatTokens(e.tokenizer, msgs, tools, effort)
+	if err != nil {
+		return nil, false, err
+	}
+	return tokens, promptEndsWithOpenThink(e.tokenizer, tokens), nil
 }
 
 func renderChatTokens(tok mlxlm.Tokenizer, msgs []api.Message, tools []api.ToolDefinition, effort string) ([]int32, error) {
@@ -483,6 +473,8 @@ func renderChatTokens(tok mlxlm.Tokenizer, msgs []api.Message, tools []api.ToolD
 			}
 		}
 		if m.Role == "tool" {
+			// mlx-go-lm validateStructuredMessages requires msg.Content == "" for role:"tool".
+			sm.Content = ""
 			sm.ToolResult = &mlxlm.StructuredToolResult{
 				ToolCallID: m.ToolCallID,
 				Content:    m.Content,
@@ -596,80 +588,6 @@ func renderToolBlocksInline(m api.Message) string {
 	default:
 		return m.Content
 	}
-}
-
-func convertToolCalls(calls []*toolgrammar.Call) []api.ToolCall {
-	if len(calls) == 0 {
-		return nil
-	}
-	out := make([]api.ToolCall, 0, len(calls))
-	for i, c := range calls {
-		if c == nil || c.Name == "" {
-			continue
-		}
-		id := c.ID
-		if id == "" {
-			id = fmt.Sprintf("call_%d", i+1)
-		}
-		var argsJSON string
-		if c.Arguments != nil {
-			if raw, err := json.Marshal(c.Arguments); err == nil {
-				argsJSON = string(raw)
-			}
-		}
-		if argsJSON == "" {
-			argsJSON = strings.TrimSpace(c.RawArguments)
-		}
-		if argsJSON == "" {
-			argsJSON = "{}"
-		}
-		out = append(out, api.ToolCall{
-			ID:   id,
-			Type: "function",
-			Function: api.FunctionCall{
-				Name:      c.Name,
-				Arguments: argsJSON,
-			},
-		})
-	}
-	return out
-}
-
-var (
-	qwenXMLBlockRe = regexp.MustCompile(`(?s)<tool_call>\s*<function=([^>\s]+)>\s*(.*?)\s*</function>\s*</tool_call>`)
-	qwenXMLParamRe = regexp.MustCompile(`(?s)<parameter=([^>\s]+)>(.*?)</parameter>`)
-)
-
-// parseQwenXMLToolCalls parses Qwen3-Coder / Qwen4 XML tool calls of the form:
-// <tool_call><function=bash><parameter=command>ls -la</parameter></function></tool_call>
-func parseQwenXMLToolCalls(text string) ([]api.ToolCall, string) {
-	matches := qwenXMLBlockRe.FindAllStringSubmatch(text, -1)
-	if len(matches) == 0 {
-		return nil, text
-	}
-	var out []api.ToolCall
-	for i, m := range matches {
-		fnName := strings.TrimSpace(m[1])
-		body := m[2]
-		args := make(map[string]any)
-		for _, pm := range qwenXMLParamRe.FindAllStringSubmatch(body, -1) {
-			k := strings.TrimSpace(pm[1])
-			v := strings.TrimPrefix(pm[2], "\n")
-			v = strings.TrimSuffix(v, "\n")
-			args[k] = v
-		}
-		rawArgs, _ := json.Marshal(args)
-		out = append(out, api.ToolCall{
-			ID:   fmt.Sprintf("call_%d", i+1),
-			Type: "function",
-			Function: api.FunctionCall{
-				Name:      fnName,
-				Arguments: string(rawArgs),
-			},
-		})
-	}
-	stripped := qwenXMLBlockRe.ReplaceAllString(text, "")
-	return out, stripped
 }
 
 func promptEndsWithOpenThink(tok mlxlm.Tokenizer, tokens []int32) bool {
