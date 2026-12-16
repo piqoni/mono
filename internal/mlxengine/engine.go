@@ -357,12 +357,12 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 				return nil, fmt.Errorf("mlx decode: %w", genErr)
 			}
 			genTokens = append(genTokens, tokID)
-			emitToken(tokID)
-
 			if isEOSToken(tokID, eosTokens) {
 				finishReason = "stop"
 				break
 			}
+			emitToken(tokID)
+
 			if len(genTokens) >= maxTokens {
 				finishReason = "length"
 				break

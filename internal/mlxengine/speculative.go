@@ -73,7 +73,10 @@ func (e *Engine) runSpeculativeDecode(
 	e.mtpFrontierHidden = frontierHidden
 
 	genTokens = append(genTokens, tok0)
-	if onToken(tok0) || isEOSToken(tok0, params.eosTokens) {
+	if isEOSToken(tok0, params.eosTokens) {
+		return genTokens, "stop", nil
+	}
+	if onToken(tok0) {
 		return genTokens, "stop", nil
 	}
 	if len(genTokens) >= params.maxTokens {
@@ -227,14 +230,20 @@ func (e *Engine) runSpeculativeDecode(
 			}
 		}
 
-		// 2d. Emit accepted drafts + nextTok, handling early EOS or maxTokens cleanly.
+		// 2d. Emit accepted drafts + nextTok, stopping BEFORE emitting any EOS token.
 		stoppedEarly := false
 		commitCount := accepted + 1 // default: commit [tok0, d_0..d_{accepted-1}], leaving nextTok as next tok0
 		for i := 0; i < accepted; i++ {
 			tok := draftIDs[i]
 			genTokens = append(genTokens, tok)
-			if onToken(tok) || isEOSToken(tok, params.eosTokens) {
+			if isEOSToken(tok, params.eosTokens) {
 				commitCount = i + 1 // commit [tok0, d_0..d_{i-1}], leaving EOS tok un-fed
+				finishReason = "stop"
+				stoppedEarly = true
+				break
+			}
+			if onToken(tok) {
+				commitCount = i + 1
 				finishReason = "stop"
 				stoppedEarly = true
 				break
@@ -248,7 +257,10 @@ func (e *Engine) runSpeculativeDecode(
 		}
 		if !stoppedEarly {
 			genTokens = append(genTokens, nextTok)
-			if onToken(nextTok) || isEOSToken(nextTok, params.eosTokens) {
+			if isEOSToken(nextTok, params.eosTokens) {
+				finishReason = "stop"
+				stoppedEarly = true
+			} else if onToken(nextTok) {
 				finishReason = "stop"
 				stoppedEarly = true
 			} else if len(genTokens) >= params.maxTokens {
