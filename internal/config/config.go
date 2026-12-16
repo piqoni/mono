@@ -12,7 +12,7 @@ import (
 
 const (
 	DefaultEndpoint        = "http://localhost:11434/v1"
-	DefaultModel           = "qwen4:35b-a3b-mlx-bf16"
+	DefaultModel           = "qwen4:35b-a3b-nvfp4"
 	DefaultTimeoutSeconds  = 120
 	DefaultMaxOutputBytes  = 256 * 1024
 	DefaultSettingsRelPath = ".mono/agent/settings.json"

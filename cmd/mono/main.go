@@ -67,7 +67,7 @@ func run(args []string) error {
 	fs.StringVar(&sessionFlag, "session", "", "Use or resume a specific session ID")
 	fs.BoolVar(&continueLast, "continue", false, "Resume the most recent session")
 	fs.StringVar(&endpointFlag, "endpoint", "", "OpenAI-compatible base URL (default http://localhost:11434/v1)")
-	fs.StringVar(&modelFlag, "model", "", "Model ID (default qwen4:35b-a3b-mlx-bf16)")
+	fs.StringVar(&modelFlag, "model", "", "Model ID (default qwen4:35b-a3b-nvfp4)")
 	fs.StringVar(&effortFlag, "effort", "", "Reasoning effort (off|none|low|medium|high|xhigh)")
 	fs.StringVar(&apiKeyFlag, "api-key", "", "Optional Bearer API key")
 	fs.IntVar(&ctxWindowFlag, "context-window", 0, "Context window tokens for meter percentage")

@@ -83,7 +83,7 @@ func TestStreamingReasoningToolCallsAndUsage(t *testing.T) {
 	var streamedThink, streamedContent strings.Builder
 
 	resp, err := client.ChatCompletion(context.Background(), ChatRequest{
-		Model:           "qwen4:35b-a3b-mlx-bf16",
+		Model:           "qwen4:35b-a3b-nvfp4",
 		Messages:        []Message{{Role: "user", Content: "list files"}},
 		ReasoningEffort: "high",
 		ExtraBody:       map[string]any{"keep_alive": "10m"},

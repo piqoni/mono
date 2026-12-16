@@ -1,6 +1,6 @@
 # mono
 
-A minimal, single-binary Go agent harness designed for **air-gapped / regulated environments** and local models (such as `qwen4:35b-a3b-mlx-bf16` on Ollama), inspired by Microsoft Research's [FreeHand](https://microsoft.github.io/FreeHand/).
+A minimal, single-binary Go agent harness designed for **air-gapped / regulated environments** and local models (such as `qwen4:35b-a3b-nvfp4` on Ollama), inspired by Microsoft Research's [FreeHand](https://microsoft.github.io/FreeHand/).
 
 ## Design Principles
 
@@ -25,14 +25,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o mono ./cmd/mo
 
 `mono` works out of the box with no config file, defaulting to:
 - **Endpoint:** `http://localhost:11434/v1`
-- **Model:** `qwen4:35b-a3b-mlx-bf16`
+- **Model:** `qwen4:35b-a3b-nvfp4`
 
 Optionally create `~/.mono/agent/settings.json` (or run `mono --init-config`):
 
 ```json
 {
   "endpoint": "http://localhost:11434/v1",
-  "model": "qwen4:35b-a3b-mlx-bf16",
+  "model": "qwen4:35b-a3b-nvfp4",
   "effort": "high",
   "context_window": 0,
   "default_timeout_s": 120,
@@ -49,7 +49,7 @@ CLI flags > Environment variables > `~/.mono/agent/settings.json` > Built-in def
 | Setting | Env Var | CLI Flag | Notes |
 |---|---|---|---|
 | `endpoint` | `MONO_ENDPOINT` | `--endpoint` | Accepts `http://host:11434`, `.../v1`, or `.../v1/chat/completions` |
-| `model` | `MONO_MODEL` | `--model` | Default `qwen4:35b-a3b-mlx-bf16` |
+| `model` | `MONO_MODEL` | `--model` | Default `qwen4:35b-a3b-nvfp4` |
 | `effort` | `MONO_EFFORT` | `--effort` | `off`/`none`, `low`, `medium`, `high`, `xhigh` (empty = server default) |
 | `api_key` | `MONO_API_KEY` | `--api-key` | Optional Bearer token |
 | `context_window` | `MONO_CONTEXT_WINDOW` | `--context-window` | Optional token limit for meter `%` display |
