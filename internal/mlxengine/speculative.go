@@ -111,7 +111,10 @@ func (e *Engine) runSpeculativeDecode(
 		defer invTempArr.Free()
 	}
 
-	draftDepth := 2
+	// Default to depth 1 (verifying L=2 tokens): on 256-expert MoE, L=2 keeps
+	// expert bandwidth tight and j=0 is already precomputed in catchup!
+	// Adaptively rises to 2 on sustained full-accept streaks (e.g. code/JSON).
+	draftDepth := 1
 	fixedDepth := 0
 	if raw := os.Getenv("MONO_DRAFT_DEPTH"); raw != "" {
 		if n, convErr := strconv.Atoi(raw); convErr == nil && n >= 1 && n <= 8 {
@@ -119,8 +122,13 @@ func (e *Engine) runSpeculativeDecode(
 			fixedDepth = n
 		}
 	}
-	zeroStreak := 0
-	var heldLogits, heldAuxHidden *mlx.Array
+	fullAcceptStreak := 0
+	var (
+		heldAuxHidden *mlx.Array
+		heldTok0      *mlx.Array
+		heldScaled0   *mlx.Array
+		heldLSE0      *mlx.Array
+	)
 
 	decodeStart := time.Now()
 	var (
@@ -174,13 +182,18 @@ func (e *Engine) runSpeculativeDecode(
 			draftLSE = make([]*mlx.Array, k)
 		}
 		for j := 0; j < k; j++ {
-			var dLogits, nextHid *mlx.Array
-			if j == 0 && heldLogits != nil && heldAuxHidden != nil {
-				dLogits, nextHid = heldLogits, heldAuxHidden
-				heldLogits, heldAuxHidden = nil, nil
-			} else {
-				dLogits, nextHid = sm.MTPDraftStep(ctx, curTok, curHid, e.mtpCache, mtpStartPos+j)
+			if j == 0 && heldTok0 != nil && heldAuxHidden != nil {
+				draftTokArrs[0] = heldTok0
+				if !greedy {
+					draftScaled[0] = heldScaled0
+					draftLSE[0] = heldLSE0
+				}
+				curTok = heldTok0
+				curHid = heldAuxHidden
+				heldTok0, heldScaled0, heldLSE0, heldAuxHidden = nil, nil, nil, nil
+				continue
 			}
+			dLogits, nextHid := sm.MTPDraftStep(ctx, curTok, curHid, e.mtpCache, mtpStartPos+j)
 			var dTok *mlx.Array
 			if greedy {
 				dTok = mlx.Reshape(mlx.Astype(mlx.ArgmaxAxis(dLogits, -1, false), mlx.Int32), 1, 1)
@@ -388,7 +401,8 @@ func (e *Engine) runSpeculativeDecode(
 
 		if !stoppedEarly {
 			// Batch accepted draft pairs + next round's j=0 frontier pair into ONE 1-layer
-			// MTP forward pass, holding (heldLogits, heldAuxHidden) so next round skips j=0!
+			// MTP forward pass, and immediately sample next round's d_0 inside AsyncEval
+			// so it finishes on GPU while Go cleans up and starts the next round!
 			catchIDs := make([]int32, commitCount)
 			copy(catchIDs, draftIDs[:accepted])
 			catchIDs[accepted] = nextTok
@@ -397,8 +411,15 @@ func (e *Engine) runSpeculativeDecode(
 				return genTokens, "", fmt.Errorf("build mtp catchup tokens: %w", err)
 			}
 			catchHids := mlx.Slice(targetMultiHidden, []int{0, 0, 0}, []int{1, commitCount, hcH}, []int{1, 1, 1})
-			heldLogits, heldAuxHidden = sm.CatchUpAndHoldMTP(ctx, catchToks, catchHids, e.mtpCache, baseOffset)
-			evalState = append(evalState, heldLogits, heldAuxHidden)
+			var nextLogits *mlx.Array
+			nextLogits, heldAuxHidden = sm.CatchUpAndHoldMTP(ctx, catchToks, catchHids, e.mtpCache, baseOffset)
+			if greedy {
+				heldTok0 = mlx.Reshape(mlx.Astype(mlx.ArgmaxAxis(nextLogits, -1, false), mlx.Int32), 1, 1)
+				evalState = append(evalState, heldTok0, heldAuxHidden)
+			} else {
+				heldScaled0, heldLSE0, heldTok0 = sampleDraftLogits(nextLogits, invTempArr)
+				evalState = append(evalState, heldTok0, heldLSE0, heldAuxHidden)
+			}
 		} else {
 			// End of turn: only catch up acceptedCommitted tokens so mtpCache.Offset() == targetOffset-1
 			// matches the multi-turn prefix reuse invariant.
@@ -427,18 +448,19 @@ func (e *Engine) runSpeculativeDecode(
 			return genTokens, finishReason, nil
 		}
 
-		// Adaptive draft depth in [1, 3] for MoE bandwidth efficiency (override with MONO_DRAFT_DEPTH).
+		// Adaptive draft depth in [1, 2] for MoE bandwidth efficiency (override with MONO_DRAFT_DEPTH).
 		if fixedDepth == 0 {
-			if accepted == k && draftDepth < 3 {
-				draftDepth++
-				zeroStreak = 0
-			} else if accepted == 0 {
-				zeroStreak++
-				if zeroStreak >= 2 && draftDepth > 1 {
-					draftDepth--
+			if accepted == k {
+				fullAcceptStreak++
+				if fullAcceptStreak >= 3 && draftDepth < 2 {
+					draftDepth = 2
+					fullAcceptStreak = 0
 				}
 			} else {
-				zeroStreak = 0
+				fullAcceptStreak = 0
+				if draftDepth > 1 {
+					draftDepth = 1
+				}
 			}
 		}
 		tok0 = nextTok

@@ -11,10 +11,77 @@ import (
 	"github.com/tmc/mlx-go/mlx/fast"
 )
 
+type sigmoidGateCfgKey struct {
+	dt   mlx.Dtype
+	gdt  mlx.Dtype
+	b, l int
+	d    int
+}
+
 var (
-	linGateOnce sync.Once
-	linGateComp *mlxcompile.Compiled
+	linGateOnce       sync.Once
+	linGateComp       *mlxcompile.Compiled
+	sigmoidGateOnce   sync.Once
+	sigmoidGateKern   *fast.Kernel
+	sigmoidGateErr    error
+	sigmoidGateCfgMu  sync.RWMutex
+	sigmoidGateCfgMap = make(map[sigmoidGateCfgKey]*fast.KernelConfig)
 )
+
+func getSigmoidGateKernel() (*fast.Kernel, error) {
+	sigmoidGateOnce.Do(func() {
+		const src = `
+uint idx = thread_position_in_grid.x;
+if (idx >= uint(Total)) return;
+float g = float(gate[idx]);
+float sig = 1.0f / (1.0f + metal::exp(-g));
+out[idx] = static_cast<T>(float(x[idx]) * sig);
+`
+		sigmoidGateKern, sigmoidGateErr = fast.MetalKernelWithHeader(
+			"qwen4_sigmoid_gate",
+			[]string{"x", "gate"},
+			[]string{"out"},
+			src,
+			"",
+			true,
+			false,
+		)
+	})
+	return sigmoidGateKern, sigmoidGateErr
+}
+
+func sigmoidGateMetal(x, gate *mlx.Array, b, l, d int) *mlx.Array {
+	dt := x.Dtype()
+	gdt := gate.Dtype()
+	if (dt != mlx.Bfloat16 && dt != mlx.Float16 && dt != mlx.Float32) ||
+		(gdt != mlx.Bfloat16 && gdt != mlx.Float16 && gdt != mlx.Float32) {
+		return nil
+	}
+	kern, err := getSigmoidGateKernel()
+	if err != nil || kern == nil {
+		return nil
+	}
+	key := sigmoidGateCfgKey{dt: dt, gdt: gdt, b: b, l: l, d: d}
+	sigmoidGateCfgMu.RLock()
+	kc := sigmoidGateCfgMap[key]
+	sigmoidGateCfgMu.RUnlock()
+	if kc == nil {
+		total := b * l * d
+		grid := ((total + 255) / 256) * 256
+		kc = kern.NewConfig(
+			[3]int{grid, 1, 1},
+			[3]int{256, 1, 1},
+			[][]int{{b, l, d}},
+			[]mlx.Dtype{dt},
+			fast.Dtype("T", dt),
+			fast.Int("Total", total),
+		)
+		sigmoidGateCfgMu.Lock()
+		sigmoidGateCfgMap[key] = kc
+		sigmoidGateCfgMu.Unlock()
+	}
+	return kern.ApplyConfig1(kc, []*mlx.Array{x, gate})
+}
 
 func getCompiledLinearOutGate() *mlxcompile.Compiled {
 	linGateOnce.Do(func() {
@@ -167,7 +234,6 @@ func (a *linearAttention) Forward(ctx context.Context, x *mlx.Array, cache *laye
 		qkv = a.inProjQKV.Forward(x)
 		zFlat = a.inProjZ.Forward(x)
 	}
-	z := mlx.Reshape(zFlat, B, L, a.numVHeads, a.headVDim)
 
 	var ba *mlx.Array
 	var betaLogits, alphaLogits *mlx.Array
@@ -247,16 +313,21 @@ func (a *linearAttention) Forward(ctx context.Context, x *mlx.Array, cache *laye
 		normW = mlx.Astype(normW, outDtype)
 	}
 	out = fast.RMSNorm(out, normW, cfg.RMSNormEps, nil)
-	if useSubgraphCompile() {
-		if res, err := getCompiledLinearOutGate().Compute(ctx, out, z); err == nil && len(res) == 1 {
-			out = res[0]
+	if gated := sigmoidGateMetal(out, zFlat, B, L, a.valueDim); gated != nil {
+		out = gated
+	} else {
+		z := mlx.Reshape(zFlat, B, L, a.numVHeads, a.headVDim)
+		if useSubgraphCompile() {
+			if res, err := getCompiledLinearOutGate().Compute(ctx, out, z); err == nil && len(res) == 1 {
+				out = res[0]
+			} else {
+				out = mlx.Astype(mlx.Multiply(mlx.Astype(out, mlx.Float32), mlx.Sigmoid(mlx.Astype(z, mlx.Float32))), outDtype)
+			}
 		} else {
 			out = mlx.Astype(mlx.Multiply(mlx.Astype(out, mlx.Float32), mlx.Sigmoid(mlx.Astype(z, mlx.Float32))), outDtype)
 		}
-	} else {
-		out = mlx.Astype(mlx.Multiply(mlx.Astype(out, mlx.Float32), mlx.Sigmoid(mlx.Astype(z, mlx.Float32))), outDtype)
+		out = mlx.Reshape(out, B, L, a.valueDim)
 	}
-	out = mlx.Reshape(out, B, L, a.valueDim)
 	if out.Dtype() != inDtype {
 		out = mlx.Astype(out, inDtype)
 	}
