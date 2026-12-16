@@ -8,42 +8,50 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"mono/internal/ollamastore"
 )
 
 const (
-	DefaultEndpoint        = "http://localhost:11434/v1"
 	DefaultModel           = "qwen4:35b-a3b-nvfp4"
 	DefaultTimeoutSeconds  = 120
+	DefaultMaxTokens       = 8192
 	DefaultMaxOutputBytes  = 256 * 1024
 	DefaultSettingsRelPath = ".mono/agent/settings.json"
 	DefaultSessionsRelDir  = ".mono/sessions"
 )
 
-// Settings holds runtime configuration for mono.
+// Settings holds runtime configuration for mono (in-process Go MLX mode).
 // Precedence: CLI overrides > environment variables > ~/.mono/agent/settings.json > defaults.
 type Settings struct {
-	Endpoint        string         `json:"endpoint"`
-	Model           string         `json:"model"`
-	Effort          string         `json:"effort,omitempty"`
-	APIKey          string         `json:"api_key,omitempty"`
-	ContextWindow   int            `json:"context_window,omitempty"`
-	DefaultTimeoutS int            `json:"default_timeout_s,omitempty"`
-	MaxTokens       int            `json:"max_tokens,omitempty"`
-	MaxOutputBytes  int            `json:"max_output_bytes,omitempty"`
-	Temperature     *float64       `json:"temperature,omitempty"`
-	Shell           string         `json:"shell,omitempty"`
-	ShowThinking    *bool          `json:"show_thinking,omitempty"`
-	ConfirmBash     bool           `json:"confirm_bash,omitempty"`
-	SessionsDir     string         `json:"sessions_dir,omitempty"`
-	ExtraBody       map[string]any `json:"extra_body,omitempty"`
+	Model           string   `json:"model"`
+	OllamaModelsDir string   `json:"ollama_models_dir,omitempty"`
+	ModelCacheDir   string   `json:"model_cache_dir,omitempty"`
+	Effort          string   `json:"effort,omitempty"`
+	ContextWindow   int      `json:"context_window,omitempty"`
+	DefaultTimeoutS int      `json:"default_timeout_s,omitempty"`
+	MaxTokens       int      `json:"max_tokens,omitempty"`
+	MaxOutputBytes  int      `json:"max_output_bytes,omitempty"`
+	Temperature     *float64 `json:"temperature,omitempty"`
+	Shell           string   `json:"shell,omitempty"`
+	ShowThinking    *bool    `json:"show_thinking,omitempty"`
+	ConfirmBash     bool     `json:"confirm_bash,omitempty"`
+	CompilePrefill  *bool    `json:"compile_prefill,omitempty"`
+	CompileDecode   *bool    `json:"compile_decode,omitempty"`
+	SessionsDir     string   `json:"sessions_dir,omitempty"`
+
+	// Kept for forward compatibility with shared settings.json files; unused in offline MLX mode.
+	Endpoint  string         `json:"endpoint,omitempty"`
+	APIKey    string         `json:"api_key,omitempty"`
+	ExtraBody map[string]any `json:"extra_body,omitempty"`
 }
 
 // Overrides represents explicit CLI flag overrides.
 type Overrides struct {
-	Endpoint        *string
 	Model           *string
+	OllamaModelsDir *string
+	ModelCacheDir   *string
 	Effort          *string
-	APIKey          *string
 	ContextWindow   *int
 	DefaultTimeoutS *int
 	MaxTokens       *int
@@ -51,26 +59,32 @@ type Overrides struct {
 	Shell           *string
 	ShowThinking    *bool
 	ConfirmBash     *bool
+	CompilePrefill  *bool
+	CompileDecode   *bool
 	SessionsDir     *string
 }
 
 func boolPtr(v bool) *bool { return &v }
 
-// DefaultSettings returns the out-of-the-box local Ollama configuration.
+// DefaultSettings returns the out-of-the-box local in-process MLX configuration.
 func DefaultSettings() Settings {
 	shellPath := os.Getenv("SHELL")
 	if shellPath == "" {
 		shellPath = "/bin/bash"
 	}
 	return Settings{
-		Endpoint:        DefaultEndpoint,
 		Model:           DefaultModel,
+		OllamaModelsDir: ollamastore.DefaultModelsDir(),
+		ModelCacheDir:   ollamastore.DefaultCacheDir(),
 		Effort:          "",
 		DefaultTimeoutS: DefaultTimeoutSeconds,
+		MaxTokens:       DefaultMaxTokens,
 		MaxOutputBytes:  DefaultMaxOutputBytes,
 		Shell:           shellPath,
 		ShowThinking:    boolPtr(true),
 		ConfirmBash:     false,
+		CompilePrefill:  boolPtr(true),
+		CompileDecode:   boolPtr(true),
 		SessionsDir:     DefaultSessionsDir(),
 	}
 }
@@ -128,17 +142,19 @@ func Load(settingsPath string, overrides Overrides) (Settings, string, error) {
 }
 
 func applyEnv(cfg *Settings) {
-	if v := strings.TrimSpace(os.Getenv("MONO_ENDPOINT")); v != "" {
-		cfg.Endpoint = v
-	}
 	if v := strings.TrimSpace(os.Getenv("MONO_MODEL")); v != "" {
 		cfg.Model = v
 	}
+	if v := strings.TrimSpace(os.Getenv("MONO_OLLAMA_MODELS")); v != "" {
+		cfg.OllamaModelsDir = v
+	} else if v := strings.TrimSpace(os.Getenv("OLLAMA_MODELS")); v != "" {
+		cfg.OllamaModelsDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MONO_MODEL_CACHE_DIR")); v != "" {
+		cfg.ModelCacheDir = v
+	}
 	if v, ok := os.LookupEnv("MONO_EFFORT"); ok {
 		cfg.Effort = strings.TrimSpace(v)
-	}
-	if v, ok := os.LookupEnv("MONO_API_KEY"); ok {
-		cfg.APIKey = strings.TrimSpace(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("MONO_CONTEXT_WINDOW")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
@@ -179,17 +195,17 @@ func applyEnv(cfg *Settings) {
 }
 
 func applyOverrides(cfg *Settings, o Overrides) {
-	if o.Endpoint != nil {
-		cfg.Endpoint = strings.TrimSpace(*o.Endpoint)
-	}
 	if o.Model != nil {
 		cfg.Model = strings.TrimSpace(*o.Model)
 	}
+	if o.OllamaModelsDir != nil {
+		cfg.OllamaModelsDir = strings.TrimSpace(*o.OllamaModelsDir)
+	}
+	if o.ModelCacheDir != nil {
+		cfg.ModelCacheDir = strings.TrimSpace(*o.ModelCacheDir)
+	}
 	if o.Effort != nil {
 		cfg.Effort = strings.TrimSpace(*o.Effort)
-	}
-	if o.APIKey != nil {
-		cfg.APIKey = strings.TrimSpace(*o.APIKey)
 	}
 	if o.ContextWindow != nil {
 		cfg.ContextWindow = *o.ContextWindow
@@ -213,20 +229,36 @@ func applyOverrides(cfg *Settings, o Overrides) {
 	if o.ConfirmBash != nil {
 		cfg.ConfirmBash = *o.ConfirmBash
 	}
+	if o.CompilePrefill != nil {
+		cfg.CompilePrefill = boolPtr(*o.CompilePrefill)
+	}
+	if o.CompileDecode != nil {
+		cfg.CompileDecode = boolPtr(*o.CompileDecode)
+	}
 	if o.SessionsDir != nil {
 		cfg.SessionsDir = strings.TrimSpace(*o.SessionsDir)
 	}
 }
 
 func normalize(cfg *Settings) {
-	if cfg.Endpoint == "" {
-		cfg.Endpoint = DefaultEndpoint
-	}
 	if cfg.Model == "" {
 		cfg.Model = DefaultModel
 	}
+	if cfg.OllamaModelsDir == "" {
+		cfg.OllamaModelsDir = ollamastore.DefaultModelsDir()
+	} else {
+		cfg.OllamaModelsDir = expandHome(cfg.OllamaModelsDir)
+	}
+	if cfg.ModelCacheDir == "" {
+		cfg.ModelCacheDir = ollamastore.DefaultCacheDir()
+	} else {
+		cfg.ModelCacheDir = expandHome(cfg.ModelCacheDir)
+	}
 	if cfg.DefaultTimeoutS <= 0 {
 		cfg.DefaultTimeoutS = DefaultTimeoutSeconds
+	}
+	if cfg.MaxTokens <= 0 {
+		cfg.MaxTokens = DefaultMaxTokens
 	}
 	if cfg.MaxOutputBytes < 0 {
 		cfg.MaxOutputBytes = 0
@@ -236,6 +268,12 @@ func normalize(cfg *Settings) {
 	}
 	if cfg.ShowThinking == nil {
 		cfg.ShowThinking = boolPtr(true)
+	}
+	if cfg.CompilePrefill == nil {
+		cfg.CompilePrefill = boolPtr(true)
+	}
+	if cfg.CompileDecode == nil {
+		cfg.CompileDecode = boolPtr(true)
 	}
 	if cfg.SessionsDir == "" {
 		cfg.SessionsDir = DefaultSessionsDir()
@@ -249,6 +287,16 @@ func (s Settings) ThinkingEnabled() bool {
 	return s.ShowThinking == nil || *s.ShowThinking
 }
 
+// PrefillCompileEnabled reports whether MLX prefill graph compilation is enabled.
+func (s Settings) PrefillCompileEnabled() bool {
+	return s.CompilePrefill == nil || *s.CompilePrefill
+}
+
+// DecodeCompileEnabled reports whether MLX decode graph compilation is enabled.
+func (s Settings) DecodeCompileEnabled() bool {
+	return s.CompileDecode == nil || *s.CompileDecode
+}
+
 // WriteExample writes a starter settings.json file to path (creating parent directories).
 func WriteExample(path string) error {
 	path = expandHome(path)
@@ -256,10 +304,11 @@ func WriteExample(path string) error {
 		return fmt.Errorf("create settings dir: %w", err)
 	}
 	example := Settings{
-		Endpoint:        DefaultEndpoint,
 		Model:           DefaultModel,
+		OllamaModelsDir: ollamastore.DefaultModelsDir(),
 		Effort:          "high",
 		DefaultTimeoutS: DefaultTimeoutSeconds,
+		MaxTokens:       DefaultMaxTokens,
 		MaxOutputBytes:  DefaultMaxOutputBytes,
 		ShowThinking:    boolPtr(true),
 		ConfirmBash:     false,

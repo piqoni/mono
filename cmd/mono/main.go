@@ -16,15 +16,19 @@ import (
 	"syscall"
 	"time"
 
+	_ "mono/internal/airgap"
+
 	"mono/internal/agent"
 	"mono/internal/api"
 	"mono/internal/config"
+	"mono/internal/mlxengine"
+	"mono/internal/ollamastore"
 	"mono/internal/shell"
 	"mono/internal/transcript"
 	"mono/internal/ui"
 )
 
-const version = "0.1.0"
+const version = "0.1.0-mlx"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -38,41 +42,45 @@ func run(args []string) error {
 	fs.SetOutput(os.Stderr)
 
 	var (
-		settingsPath  string
-		initConfig    bool
-		printConfig   bool
-		showVersion   bool
-		promptFlag    string
-		sessionFlag   string
-		continueLast  bool
-		endpointFlag  string
-		modelFlag     string
-		effortFlag    string
-		apiKeyFlag    string
-		ctxWindowFlag int
-		timeoutFlag   int
-		maxTokensFlag int
-		tempFlag      string
-		shellFlag     string
-		thinkingFlag  string
-		confirmFlag   bool
-		sessionsDir   string
+		settingsPath    string
+		initConfig      bool
+		printConfig     bool
+		listModels      bool
+		resolveModel    bool
+		showVersion     bool
+		promptFlag      string
+		sessionFlag     string
+		continueLast    bool
+		modelFlag       string
+		ollamaModelsDir string
+		modelCacheDir   string
+		effortFlag      string
+		ctxWindowFlag   int
+		timeoutFlag     int
+		maxTokensFlag   int
+		tempFlag        string
+		shellFlag       string
+		thinkingFlag    string
+		confirmFlag     bool
+		sessionsDir     string
 	)
 
 	fs.StringVar(&settingsPath, "settings", "", "Path to settings.json (default ~/.mono/agent/settings.json)")
 	fs.BoolVar(&initConfig, "init-config", false, "Write starter ~/.mono/agent/settings.json and exit")
 	fs.BoolVar(&printConfig, "print-config", false, "Print effective configuration and exit")
+	fs.BoolVar(&listModels, "list-models", false, "List locally downloaded Ollama models and exit")
+	fs.BoolVar(&resolveModel, "resolve-model", false, "Resolve local model files without loading weights and exit")
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
 	fs.StringVar(&promptFlag, "p", "", "Run a single prompt non-interactively and exit")
 	fs.StringVar(&sessionFlag, "session", "", "Use or resume a specific session ID")
 	fs.BoolVar(&continueLast, "continue", false, "Resume the most recent session")
-	fs.StringVar(&endpointFlag, "endpoint", "", "OpenAI-compatible base URL (default http://localhost:11434/v1)")
-	fs.StringVar(&modelFlag, "model", "", "Model ID (default qwen4:35b-a3b-nvfp4)")
+	fs.StringVar(&modelFlag, "model", "", "Ollama model tag or local directory/GGUF path (default qwen4:35b-a3b-nvfp4)")
+	fs.StringVar(&ollamaModelsDir, "ollama-models", "", "Ollama models directory (default $OLLAMA_MODELS or ~/.ollama/models)")
+	fs.StringVar(&modelCacheDir, "model-cache", "", "Directory for zero-copy symlink views of Ollama blobs (default ~/.mono/cache/models)")
 	fs.StringVar(&effortFlag, "effort", "", "Reasoning effort (off|none|low|medium|high|xhigh)")
-	fs.StringVar(&apiKeyFlag, "api-key", "", "Optional Bearer API key")
 	fs.IntVar(&ctxWindowFlag, "context-window", 0, "Context window tokens for meter percentage")
 	fs.IntVar(&timeoutFlag, "timeout", 0, "Default bash tool timeout in seconds")
-	fs.IntVar(&maxTokensFlag, "max-tokens", 0, "Optional max_tokens per completion")
+	fs.IntVar(&maxTokensFlag, "max-tokens", 0, "Maximum tokens generated per turn (default 8192)")
 	fs.StringVar(&tempFlag, "temperature", "", "Optional sampling temperature")
 	fs.StringVar(&shellFlag, "shell", "", "Shell binary for the bash tool")
 	fs.StringVar(&thinkingFlag, "show-thinking", "", "Show thinking trace (true|false)")
@@ -80,7 +88,7 @@ func run(args []string) error {
 	fs.StringVar(&sessionsDir, "sessions-dir", "", "Directory for session transcripts (default ~/.mono/sessions)")
 
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "mono %s — minimal air-gapped local agent harness (FreeHand-style)\n\n", version)
+		fmt.Fprintf(os.Stderr, "mono %s — minimal air-gapped in-process Go MLX agent harness (FreeHand-style)\n\n", version)
 		fmt.Fprintf(os.Stderr, "Usage:\n  mono [flags] [prompt]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
@@ -112,24 +120,23 @@ func run(args []string) error {
 		return nil
 	}
 
-	// Track which flags were explicitly set so CLI overrides only apply when passed.
 	setFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) {
 		setFlags[f.Name] = true
 	})
 
 	var overrides config.Overrides
-	if setFlags["endpoint"] {
-		overrides.Endpoint = &endpointFlag
-	}
 	if setFlags["model"] {
 		overrides.Model = &modelFlag
 	}
+	if setFlags["ollama-models"] {
+		overrides.OllamaModelsDir = &ollamaModelsDir
+	}
+	if setFlags["model-cache"] {
+		overrides.ModelCacheDir = &modelCacheDir
+	}
 	if setFlags["effort"] {
 		overrides.Effort = &effortFlag
-	}
-	if setFlags["api-key"] {
-		overrides.APIKey = &apiKeyFlag
 	}
 	if setFlags["context-window"] {
 		overrides.ContextWindow = &ctxWindowFlag
@@ -170,17 +177,39 @@ func run(args []string) error {
 	}
 
 	if printConfig {
-		display := cfg
-		if display.APIKey != "" {
-			display.APIKey = "***redacted***"
-		}
 		out := map[string]any{
 			"loaded_from": loadedFrom,
-			"settings":    display,
+			"backend":     "go-mlx (in-process, offline)",
+			"settings":    cfg,
 		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(out)
+	}
+
+	if listModels {
+		models, err := ollamastore.ListLocalModels(cfg.OllamaModelsDir)
+		if err != nil {
+			return err
+		}
+		if len(models) == 0 {
+			fmt.Fprintf(os.Stderr, "no downloaded models found in %s\n", cfg.OllamaModelsDir)
+			return nil
+		}
+		for _, m := range models {
+			fmt.Println(m)
+		}
+		return nil
+	}
+
+	if resolveModel {
+		resolved, err := ollamastore.Resolve(cfg.Model, cfg.OllamaModelsDir, cfg.ModelCacheDir)
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(resolved)
 	}
 
 	workDir, err := os.Getwd()
@@ -207,7 +236,23 @@ func run(args []string) error {
 
 	stdinReader := bufio.NewReader(os.Stdin)
 	term := ui.NewTerminal(os.Stdout, os.Stderr, stdinReader, cfg.ThinkingEnabled())
-	client := api.NewClient(cfg.Endpoint, cfg.APIKey)
+
+	term.PrintInfo("loading local model %s via Go MLX (offline)...", cfg.Model)
+	loadStart := time.Now()
+	engine, err := mlxengine.Open(context.Background(), mlxengine.Options{
+		Model:           cfg.Model,
+		OllamaModelsDir: cfg.OllamaModelsDir,
+		CacheDir:        cfg.ModelCacheDir,
+		DefaultMaxTok:   cfg.MaxTokens,
+		CompilePrefill:  cfg.PrefillCompileEnabled(),
+		CompileDecode:   cfg.DecodeCompileEnabled(),
+	})
+	if err != nil {
+		return err
+	}
+	defer engine.Close()
+	term.PrintInfo("loaded %s (%s) in %s", engine.Resolved().Ref, engine.Resolved().Format, time.Since(loadStart).Round(10*time.Millisecond))
+
 	runner := &shell.Runner{
 		Shell:          cfg.Shell,
 		WorkDir:        workDir,
@@ -215,7 +260,7 @@ func run(args []string) error {
 		MaxOutputBytes: cfg.MaxOutputBytes,
 		OverflowDir:    store.SessionDir,
 	}
-	ag := agent.New(cfg, client, runner, store, initialMsgs, workDir, term)
+	ag := agent.New(cfg, engine, runner, store, initialMsgs, workDir, term)
 
 	// Resolve one-shot prompt from -p, positional args, or piped stdin.
 	oneShot := strings.TrimSpace(promptFlag)
@@ -239,15 +284,17 @@ func run(args []string) error {
 		return nil
 	}
 
-	return runREPL(ag, term, stdinReader, loadedFrom)
+	return runREPL(ag, &engine, term, stdinReader, loadedFrom)
 }
 
-func runREPL(ag *agent.Agent, term *ui.Terminal, reader *bufio.Reader, loadedFrom string) error {
+func runREPL(ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal, reader *bufio.Reader, loadedFrom string) error {
 	effortLabel := ag.Config.Effort
 	if effortLabel == "" {
 		effortLabel = "default"
 	}
-	term.PrintInfo("mono %s | model: %s | effort: %s | endpoint: %s", version, ag.Config.Model, effortLabel, ag.Config.Endpoint)
+	resolved := (*enginePtr).Resolved()
+	term.PrintInfo("mono %s | backend: go-mlx (offline) | model: %s (%s) | effort: %s", version, ag.Config.Model, resolved.Format, effortLabel)
+	term.PrintInfo("weights: %s", resolved.Path)
 	if loadedFrom != "" {
 		term.PrintInfo("settings: %s", loadedFrom)
 	}
@@ -299,7 +346,7 @@ func runREPL(ag *agent.Agent, term *ui.Terminal, reader *bufio.Reader, loadedFro
 		}
 
 		if strings.HasPrefix(input, "/") {
-			quit, handled := handleSlashCommand(input, ag, term)
+			quit, handled := handleSlashCommand(input, ag, enginePtr, term)
 			if quit {
 				return nil
 			}
@@ -355,7 +402,7 @@ func readUserInput(r *bufio.Reader) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-func handleSlashCommand(input string, ag *agent.Agent, term *ui.Terminal) (quit bool, handled bool) {
+func handleSlashCommand(input string, ag *agent.Agent, enginePtr **mlxengine.Engine, term *ui.Terminal) (quit bool, handled bool) {
 	fields := strings.Fields(input)
 	if len(fields) == 0 {
 		return false, false
@@ -371,12 +418,13 @@ func handleSlashCommand(input string, ag *agent.Agent, term *ui.Terminal) (quit 
 		return true, true
 	case "/help", "/h":
 		term.PrintInfo("commands:")
-		term.PrintInfo("  /status                      show model, effort, endpoint, session, meter")
-		term.PrintInfo("  /effort <level|default>      set reasoning effort (off|none|low|medium|high|xhigh|default)")
-		term.PrintInfo("  /model <id>                  switch model ID")
+		term.PrintInfo("  /status                      show model, local weights, effort, session, meter")
+		term.PrintInfo("  /models                      list locally downloaded Ollama models")
+		term.PrintInfo("  /model <tag-or-path>         load a different local model into MLX")
+		term.PrintInfo("  /effort <level|default>      set thinking effort (off|none|low|medium|high|xhigh|default)")
 		term.PrintInfo("  /thinking [on|off]           toggle displaying reasoning traces")
 		term.PrintInfo("  /transcript                  show transcript.json path and message count")
-		term.PrintInfo("  /new                         start a fresh session and empty transcript")
+		term.PrintInfo("  /new                         start a fresh session and reset KV cache")
 		term.PrintInfo("  /quit                        exit mono")
 		return false, true
 	case "/status":
@@ -384,12 +432,28 @@ func handleSlashCommand(input string, ag *agent.Agent, term *ui.Terminal) (quit 
 		if effort == "" {
 			effort = "default"
 		}
-		term.PrintInfo("model:      %s", ag.Config.Model)
+		resolved := (*enginePtr).Resolved()
+		term.PrintInfo("backend:    go-mlx (in-process, offline)")
+		term.PrintInfo("model:      %s (%s)", ag.Config.Model, resolved.Format)
+		term.PrintInfo("weights:    %s", resolved.Path)
 		term.PrintInfo("effort:     %s", effort)
-		term.PrintInfo("endpoint:   %s", ag.Config.Endpoint)
 		term.PrintInfo("session:    %s", ag.Store.SessionID)
 		term.PrintInfo("transcript: %s (%d messages)", ag.Store.Path, len(ag.Messages))
 		term.PrintInfo("meter:      %s", ag.Meter.Format(ag.Messages))
+		return false, true
+	case "/models":
+		models, err := ollamastore.ListLocalModels(ag.Config.OllamaModelsDir)
+		if err != nil {
+			term.PrintError("list models failed: %v", err)
+			return false, true
+		}
+		if len(models) == 0 {
+			term.PrintInfo("no downloaded models in %s", ag.Config.OllamaModelsDir)
+			return false, true
+		}
+		for _, m := range models {
+			term.PrintInfo("  %s", m)
+		}
 		return false, true
 	case "/effort":
 		if arg == "" {
@@ -406,15 +470,32 @@ func handleSlashCommand(input string, ag *agent.Agent, term *ui.Terminal) (quit 
 			return false, true
 		}
 		ag.Config.Effort = arg
-		term.PrintInfo("effort set to %s (sent as reasoning_effort=%s)", arg, api.NormalizeReasoningEffort(arg))
+		term.PrintInfo("effort set to %s (normalized=%s)", arg, api.NormalizeReasoningEffort(arg))
 		return false, true
 	case "/model":
 		if arg == "" {
-			term.PrintInfo("model: %s", ag.Config.Model)
+			term.PrintInfo("model: %s (%s)", ag.Config.Model, (*enginePtr).Resolved().Path)
 			return false, true
 		}
+		term.PrintInfo("loading local model %s...", arg)
+		start := time.Now()
+		nextEngine, err := mlxengine.Open(context.Background(), mlxengine.Options{
+			Model:           arg,
+			OllamaModelsDir: ag.Config.OllamaModelsDir,
+			CacheDir:        ag.Config.ModelCacheDir,
+			DefaultMaxTok:   ag.Config.MaxTokens,
+			CompilePrefill:  ag.Config.PrefillCompileEnabled(),
+			CompileDecode:   ag.Config.DecodeCompileEnabled(),
+		})
+		if err != nil {
+			term.PrintError("failed loading %s: %v", arg, err)
+			return false, true
+		}
+		_ = (*enginePtr).Close()
+		*enginePtr = nextEngine
+		ag.Client = nextEngine
 		ag.Config.Model = arg
-		term.PrintInfo("model set to %s", arg)
+		term.PrintInfo("loaded %s (%s) in %s", nextEngine.Resolved().Ref, nextEngine.Resolved().Format, time.Since(start).Round(10*time.Millisecond))
 		return false, true
 	case "/thinking":
 		if arg == "" {
@@ -445,6 +526,7 @@ func handleSlashCommand(input string, ag *agent.Agent, term *ui.Terminal) (quit 
 			term.PrintError("failed creating new session: %v", err)
 			return false, true
 		}
+		(*enginePtr).ResetCache()
 		ag.Store = store
 		ag.Messages = msgs
 		ag.Meter = agent.NewMeter(ag.Config.ContextWindow)

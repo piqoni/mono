@@ -10,9 +10,10 @@ func TestLoadDefaultsWhenFileMissing(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
 	t.Setenv("MONO_SETTINGS", "")
-	t.Setenv("MONO_ENDPOINT", "")
 	t.Setenv("MONO_MODEL", "")
 	t.Setenv("MONO_EFFORT", "")
+	t.Setenv("OLLAMA_MODELS", "")
+	t.Setenv("MONO_OLLAMA_MODELS", "")
 
 	cfg, loadedFrom, err := Load("", Overrides{})
 	if err != nil {
@@ -21,11 +22,11 @@ func TestLoadDefaultsWhenFileMissing(t *testing.T) {
 	if loadedFrom != "" {
 		t.Fatalf("expected empty loadedFrom, got %q", loadedFrom)
 	}
-	if cfg.Endpoint != DefaultEndpoint {
-		t.Fatalf("expected default endpoint %q, got %q", DefaultEndpoint, cfg.Endpoint)
-	}
 	if cfg.Model != DefaultModel {
 		t.Fatalf("expected default model %q, got %q", DefaultModel, cfg.Model)
+	}
+	if cfg.OllamaModelsDir != filepath.Join(tmp, ".ollama", "models") {
+		t.Fatalf("unexpected default OllamaModelsDir: %q", cfg.OllamaModelsDir)
 	}
 	if cfg.DefaultTimeoutS != DefaultTimeoutSeconds {
 		t.Fatalf("expected default timeout %d, got %d", DefaultTimeoutSeconds, cfg.DefaultTimeoutS)
@@ -39,12 +40,11 @@ func TestLoadPrecedenceFileEnvCLI(t *testing.T) {
 	tmp := t.TempDir()
 	settingsPath := filepath.Join(tmp, "settings.json")
 	content := `{
-		"endpoint": "http://10.0.0.5:11434/v1",
-		"model": "qwen4:35b-a3b",
+		"model": "qwen4:35b-a3b-nvfp4",
+		"ollama_models_dir": "/opt/models/ollama",
 		"effort": "low",
 		"context_window": 65536,
-		"show_thinking": false,
-		"extra_body": {"think": "low"}
+		"show_thinking": false
 	}`
 	if err := os.WriteFile(settingsPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -52,6 +52,8 @@ func TestLoadPrecedenceFileEnvCLI(t *testing.T) {
 
 	t.Setenv("MONO_MODEL", "qwen4:env-override")
 	t.Setenv("MONO_EFFORT", "high")
+	t.Setenv("OLLAMA_MODELS", "")
+	t.Setenv("MONO_OLLAMA_MODELS", "")
 
 	cliEffort := "xhigh"
 	cfg, loadedFrom, err := Load(settingsPath, Overrides{
@@ -63,8 +65,8 @@ func TestLoadPrecedenceFileEnvCLI(t *testing.T) {
 	if loadedFrom != settingsPath {
 		t.Fatalf("expected loadedFrom %q, got %q", settingsPath, loadedFrom)
 	}
-	if cfg.Endpoint != "http://10.0.0.5:11434/v1" {
-		t.Fatalf("unexpected endpoint: %q", cfg.Endpoint)
+	if cfg.OllamaModelsDir != "/opt/models/ollama" {
+		t.Fatalf("unexpected ollama_models_dir: %q", cfg.OllamaModelsDir)
 	}
 	if cfg.Model != "qwen4:env-override" {
 		t.Fatalf("expected env override model, got %q", cfg.Model)
@@ -77,9 +79,6 @@ func TestLoadPrecedenceFileEnvCLI(t *testing.T) {
 	}
 	if cfg.ThinkingEnabled() {
 		t.Fatalf("expected show_thinking false from settings file")
-	}
-	if cfg.ExtraBody["think"] != "low" {
-		t.Fatalf("expected extra_body preserved, got %#v", cfg.ExtraBody)
 	}
 }
 
