@@ -150,3 +150,92 @@ func TestResolveOllamaGGUFManifest(t *testing.T) {
 		t.Fatalf("expected .gguf symlink, got %+v", resolved)
 	}
 }
+
+func TestResolveOllamaQwen4TensorAndCompatTokenizer(t *testing.T) {
+	modelsDir := t.TempDir()
+	cacheDir := t.TempDir()
+	blobsDir := filepath.Join(modelsDir, "blobs")
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	writeBlob := func(data []byte) string {
+		sum := sha256.Sum256(data)
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		path := filepath.Join(blobsDir, "sha256-"+hex.EncodeToString(sum[:]))
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return digest
+	}
+
+	stHeader := []byte(`{"__metadata__":{"format":"mlx"}}`)
+	stBlob := make([]byte, 8+len(stHeader)+16)
+	binary.LittleEndian.PutUint64(stBlob[:8], uint64(len(stHeader)))
+	copy(stBlob[8:], stHeader)
+
+	cfgDigest := writeBlob([]byte(`{"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"model_type":"qwen4_moe_text","hidden_size":2048}}`))
+	compatTokDigest := writeBlob([]byte(`{"model":{"type":"BPE"},"added_tokens":[]}`))
+	tokCfgDigest := writeBlob([]byte(`{"tokenizer_class":"Qwen4Tokenizer","chat_template":"..."}`))
+	tensorDigest := writeBlob(stBlob)
+
+	manifest := ociManifest{
+		SchemaVersion: 2,
+		Layers: []ociDescriptor{
+			{
+				MediaType: "application/vnd.ollama.image.tensor",
+				Digest:    tensorDigest,
+				Name:      "model.language_model.embed_tokens.weight",
+			},
+			// Duplicate tensor digest should be deduplicated.
+			{
+				MediaType: "application/vnd.ollama.image.tensor",
+				Digest:    tensorDigest,
+				Name:      "model.language_model.embed_tokens.weight.scale",
+			},
+			{
+				MediaType:   "application/json",
+				Digest:      cfgDigest,
+				Annotations: map[string]string{"org.opencontainers.image.title": "config.json"},
+			},
+			{
+				MediaType:   "application/json",
+				Digest:      compatTokDigest,
+				Annotations: map[string]string{"org.opencontainers.image.title": "tokenizer-compat/tokenizer.json"},
+			},
+			{
+				MediaType:   "application/json",
+				Digest:      tokCfgDigest,
+				Annotations: map[string]string{"org.opencontainers.image.title": "tokenizer_config.json"},
+			},
+		},
+	}
+
+	manifestPath := filepath.Join(modelsDir, "manifests", "registry.ollama.ai", "library", "qwen4", "35b-a3b-nvfp4")
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := Resolve("qwen4:35b-a3b-nvfp4", modelsDir, cacheDir)
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	for _, name := range []string{
+		"config.json",
+		"tokenizer.json",
+		"tokenizer_config.json",
+		"model.language_model.embed_tokens.weight.safetensors",
+	} {
+		if _, err := os.Stat(filepath.Join(resolved.Path, name)); err != nil {
+			t.Fatalf("expected %s in %s: %v", name, resolved.Path, err)
+		}
+	}
+	matches, _ := filepath.Glob(filepath.Join(resolved.Path, "*.safetensors"))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 deduplicated .safetensors symlink, got %v", matches)
+	}
+}

@@ -214,6 +214,7 @@ type ociDescriptor struct {
 	MediaType   string            `json:"mediaType"`
 	Digest      string            `json:"digest"`
 	Size        int64             `json:"size"`
+	Name        string            `json:"name,omitempty"`
 	From        string            `json:"from,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
@@ -266,7 +267,9 @@ func resolveFromOllamaManifest(ref, manifestPath string, rawManifest []byte, mod
 		kind     string // "gguf", "safetensors", "meta"
 	}
 	var entries []fileEntry
+	var deferredCompat []fileEntry
 	usedNames := make(map[string]bool)
+	seenSafetensorsDigests := make(map[string]bool)
 	safetensorCount := 0
 
 	for _, layer := range m.Layers {
@@ -298,19 +301,32 @@ func resolveFromOllamaManifest(ref, manifestPath string, rawManifest []byte, mod
 		}
 
 		// Determine logical filename for this blob.
-		name := layerTitle(layer, configFileMap)
-		if name != "" {
-			name = filepath.Base(name)
+		rawTitle := layerTitle(layer, configFileMap)
+		cleanTitle := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rawTitle)), "./")
+		isCompatSubdir := strings.HasPrefix(cleanTitle, "tokenizer-compat/")
+		name := ""
+		if cleanTitle != "" {
+			name = filepath.Base(cleanTitle)
 		}
 
 		kind := classifyBlob(blobPath, mt, name)
-		if name == "" {
+		if kind == "safetensors" {
+			if seenSafetensorsDigests[layer.Digest] {
+				continue
+			}
+			seenSafetensorsDigests[layer.Digest] = true
+			if name == "" {
+				safetensorCount++
+				name = fmt.Sprintf("model-%05d.safetensors", safetensorCount)
+			} else if !strings.HasSuffix(strings.ToLower(name), ".safetensors") {
+				// mlxlm discovers weight shards via *.safetensors; Ollama tensor layers
+				// can carry bare tensor names without an extension.
+				name = sanitizeName(name) + ".safetensors"
+			}
+		} else if name == "" {
 			switch kind {
 			case "gguf":
 				name = "model.gguf"
-			case "safetensors":
-				safetensorCount++
-				name = fmt.Sprintf("model-%05d.safetensors", safetensorCount)
 			default:
 				name = sniffJSONFilename(blobPath)
 			}
@@ -319,6 +335,14 @@ func resolveFromOllamaManifest(ref, manifestPath string, rawManifest []byte, mod
 		if name == "" {
 			continue
 		}
+
+		// Defer tokenizer-compat/* files (e.g. Qwen4's tokenizer-compat/tokenizer.json)
+		// so they only fill in if a root file with the same name is absent.
+		if isCompatSubdir && kind == "meta" {
+			deferredCompat = append(deferredCompat, fileEntry{name: name, blobPath: blobPath, kind: kind})
+			continue
+		}
+
 		if usedNames[name] {
 			ext := filepath.Ext(name)
 			base := strings.TrimSuffix(name, ext)
@@ -332,6 +356,14 @@ func resolveFromOllamaManifest(ref, manifestPath string, rawManifest []byte, mod
 		}
 		usedNames[name] = true
 		entries = append(entries, fileEntry{name: name, blobPath: blobPath, kind: kind})
+	}
+
+	// Promote tokenizer-compat/* files (such as tokenizer.json) when no root file exists.
+	for _, ce := range deferredCompat {
+		if !usedNames[ce.name] {
+			usedNames[ce.name] = true
+			entries = append(entries, ce)
+		}
 	}
 
 	if len(entries) == 0 {
@@ -358,7 +390,9 @@ func resolveFromOllamaManifest(ref, manifestPath string, rawManifest []byte, mod
 
 	var ggufPaths []string
 	hasSafetensors := false
+	wanted := make(map[string]bool, len(entries))
 	for _, e := range entries {
+		wanted[e.name] = true
 		linkPath := filepath.Join(viewDir, e.name)
 		if err := ensureSymlink(e.blobPath, linkPath); err != nil {
 			return nil, fmt.Errorf("symlink %s -> %s: %w", linkPath, e.blobPath, err)
@@ -368,6 +402,14 @@ func resolveFromOllamaManifest(ref, manifestPath string, rawManifest []byte, mod
 		}
 		if e.kind == "safetensors" {
 			hasSafetensors = true
+		}
+	}
+	// Remove any stale symlinks left behind by earlier versions of mono.
+	if dirEntries, err := os.ReadDir(viewDir); err == nil {
+		for _, de := range dirEntries {
+			if !wanted[de.Name()] {
+				_ = os.Remove(filepath.Join(viewDir, de.Name()))
+			}
 		}
 	}
 
@@ -488,6 +530,9 @@ func layerTitle(layer ociDescriptor, cfgMap map[string]string) string {
 				return v
 			}
 		}
+	}
+	if v := strings.TrimSpace(layer.Name); v != "" {
+		return v
 	}
 	if v := strings.TrimSpace(layer.From); v != "" {
 		return v

@@ -18,6 +18,7 @@ import (
 
 	"mono/internal/api"
 	"mono/internal/ollamastore"
+	_ "mono/internal/qwen4moe"
 )
 
 const defaultMLXMaxTokens = 8192
@@ -183,9 +184,12 @@ func (e *Engine) ChatCompletion(ctx context.Context, req api.ChatRequest, cb api
 	decodeOpts.TopP = 0.95
 	decodeOpts.MaxTokens = maxTokens
 	decodeOpts.EOSTokens = e.tokenizer.EOSTokenIDs()
-	hostRouted := models.RoutesExpertsOnHost(e.model)
-	decodeOpts.CompilePrefill = e.compilePrefill && !hostRouted
-	decodeOpts.DisableIteratorCompile = !e.compileDecode || hostRouted
+	disableCompile := models.RoutesExpertsOnHost(e.model)
+	if sc, ok := any(e.model).(interface{ SupportsCompile() bool }); ok && !sc.SupportsCompile() {
+		disableCompile = true
+	}
+	decodeOpts.CompilePrefill = e.compilePrefill && !disableCompile
+	decodeOpts.DisableIteratorCompile = !e.compileDecode || disableCompile
 
 	if e.resolved != nil && e.resolved.Params != nil {
 		if tp, ok := asFloat64(e.resolved.Params["top_p"]); ok && tp > 0 {

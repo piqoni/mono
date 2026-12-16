@@ -118,7 +118,12 @@ Interactive commands:
 - `/new` — start a fresh session and reset KV cache
 - `/quit` — exit
 
-## Important Compatibility Note for Qwen4 / NVFP4
+## Qwen4-MoE / NVFP4 Support
 
-- `ollamastore.Resolve` handles Ollama OCI manifests (both GGUF blobs and multi-shard safetensors/NVFP4 layers) as well as direct HuggingFace/MLX local directories.
-- Because `qwen4` (`qwen4_moe`) is a brand-new architecture, if your `config.json`'s `model_type` is newer than `github.com/tmc/mlx-go-lm v0.1.1`'s built-in model registry, `mlxengine.Open` will surface the exact `mlxlm` loader error immediately so you can update `github.com/tmc/mlx-go-lm` as soon as upstream adds the matching `model_type`.
+- `internal/qwen4moe` implements the `qwen4_moe` (`Qwen4MoeForConditionalGeneration` / `qwen4_moe_text`) architecture directly on top of `github.com/tmc/mlx-go` and registers it with `mlx-go-lm`'s model registry (`models.Register`):
+  - Multi-stream hyper-connections (`hc_count=4`) with zero-centered stream RMSNorm
+  - Hybrid layers: GatedDeltaNet linear attention (depthwise causal Conv1d + Metal recurrence kernel with FP32 state + sigmoid output gate) and full QSA attention (partial interleaved MRoPE + sparse block-compressed top-K indexer)
+  - Packed Sparse MoE (`GatherQMM` / `GatherMM`) + gated shared expert
+  - PLE (Engram) n-gram embedding shards with dilated causal Conv1d
+  - NVFP4 / MXFP4 / Affine / BF16 quantization with raw checkpoint `global_scale` / `_scale_2` support
+- `ollamastore.Resolve` handles Ollama OCI manifests (both GGUF blobs and per-tensor/multi-shard safetensors/NVFP4 layers, automatically adding `.safetensors` extensions and promoting `tokenizer-compat/tokenizer.json` when no root `tokenizer.json` is present) as well as direct local MLX directories.
