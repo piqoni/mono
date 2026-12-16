@@ -29,16 +29,38 @@ type Layer struct {
 	PLE       *PLE
 }
 
+const (
+	// prefillChunkSize caps how many prompt tokens are pushed through all layers
+	// at once so peak MoE/attention activation memory stays bounded on unified memory.
+	prefillChunkSize = 128
+	// layerEvalChunk mirrors Ollama's forwardDispatchChunk=4: during prefill we
+	// synchronize every 4 layers so temporary MoE activations are released before
+	// building the next group; during decode we AsyncEval every 4 layers to
+	// overlap host graph construction with Metal GPU execution.
+	layerEvalChunk = 4
+)
+
 // Model implements models.LanguageModel, models.CacheBuilder, and models.MapWeightLoader
 // for the Qwen4-MoE family (including NVFP4 / MXFP4 / Affine / BF16 checkpoints).
 type Model struct {
-	cfg        *Config
-	modelCfg   *models.ModelConfig
-	embed      *embeddingLayer
-	layers     []*Layer
-	outputMix  *hyperConnection
-	lmHead     *linearLayer
-	loaded     bool
+	cfg       *Config
+	modelCfg  *models.ModelConfig
+	embed     *embeddingLayer
+	layers    []*Layer
+	outputMix *hyperConnection
+	lmHead    *linearLayer
+	hostPLE   map[string]*hostPLETable
+	loaded    bool
+}
+
+// Close releases any host-backed PLE mmap regions owned by the model.
+func (m *Model) Close() error {
+	if m == nil || m.hostPLE == nil {
+		return nil
+	}
+	err := closeHostPLETables(m.hostPLE)
+	m.hostPLE = nil
+	return err
 }
 
 var (
@@ -190,7 +212,8 @@ func (m *Model) loadLayer(weights map[string]*mlx.Array, prefix, kind string, ha
 		return nil, err
 	}
 	if hasPLE {
-		if l.PLE, err = loadPLE(m.cfg, weights, prefix+".ple"); err != nil {
+		plePrefix := prefix + ".ple"
+		if l.PLE, err = loadPLE(m.cfg, weights, plePrefix, m.hostPLE[plePrefix]); err != nil {
 			return nil, err
 		}
 	}
@@ -238,14 +261,16 @@ type cacheListCarrier interface {
 	Caches() []models.Cache
 }
 
-// Forward runs one prefill or decode step and returns logits [B, L, VocabSize].
+// Forward runs one prefill or decode step and returns logits for the next token.
+// Long prefills (L > prefillChunkSize) are processed in chunks with periodic
+// per-layer-group Eval so Metal command buffer memory stays bounded, matching
+// Ollama's Qwen4 runner behavior.
 func (m *Model) Forward(_ context.Context, inputs *mlx.Array, cache models.Cache) (*mlx.Array, models.Cache) {
 	if !m.loaded {
 		panic("qwen4moe: Forward called before LoadWeights")
 	}
 
 	var layerCaches []*layerCache
-	offset := 0
 	if carrier, ok := cache.(cacheListCarrier); ok {
 		raw := carrier.Caches()
 		if len(raw) == len(m.layers) {
@@ -255,19 +280,47 @@ func (m *Model) Forward(_ context.Context, inputs *mlx.Array, cache models.Cache
 					layerCaches[i] = lc
 				}
 			}
-			if layerCaches[0] != nil {
-				offset = layerCaches[0].offset
-			}
 		}
 	}
 
 	s := inputs.Shape()
 	B, L := s[0], s[1]
 
+	if L <= prefillChunkSize {
+		return m.forwardChunk(inputs, layerCaches, true), cache
+	}
+
+	var logits *mlx.Array
+	for start := 0; start < L; start += prefillChunkSize {
+		end := start + prefillChunkSize
+		if end > L {
+			end = L
+		}
+		chunk := mlx.Slice(inputs, []int{0, start}, []int{B, end}, []int{1, 1})
+		isLast := end == L
+		logits = m.forwardChunk(chunk, layerCaches, isLast)
+		if !isLast {
+			mlx.ClearCache()
+		}
+	}
+	return logits, cache
+}
+
+func (m *Model) forwardChunk(inputs *mlx.Array, layerCaches []*layerCache, computeLogits bool) *mlx.Array {
+	offset := 0
+	if len(layerCaches) > 0 && layerCaches[0] != nil {
+		offset = layerCaches[0].offset
+	}
+
+	s := inputs.Shape()
+	B, L := s[0], s[1]
+	isPrefill := L > 1
+
 	emb := m.embed.Forward(inputs)
 	rope := newRopeTables(m.cfg, B, L, offset, emb.Dtype())
 	hidden := expandStreams(emb, m.cfg)
 
+	var evalBuf []*mlx.Array
 	for i, layer := range m.layers {
 		var lc *layerCache
 		if layerCaches != nil {
@@ -293,9 +346,49 @@ func (m *Model) Forward(_ context.Context, inputs *mlx.Array, cache models.Cache
 		if lc != nil {
 			lc.offset += L
 		}
+
+		// Commit layer groups to keep Metal command buffer peak memory low.
+		if (i+1)%layerEvalChunk == 0 && i+1 < len(m.layers) {
+			if isPrefill {
+				evalBuf = evalBuf[:0]
+				evalBuf = append(evalBuf, hidden)
+				startLayer := i + 1 - layerEvalChunk
+				for j := startLayer; j <= i; j++ {
+					if layerCaches != nil && layerCaches[j] != nil {
+						evalBuf = append(evalBuf, layerCaches[j].InnerState()...)
+					}
+				}
+				if err := mlx.Eval(evalBuf...); err != nil {
+					panic(fmt.Errorf("qwen4moe: prefill eval layer %d: %w", i, err))
+				}
+			} else if offset > 0 {
+				_ = mlx.AsyncEval(hidden)
+			}
+		}
 	}
 
+	if !computeLogits {
+		// Materialize final hidden & trailing layer cache states before next prefill chunk.
+		evalBuf = evalBuf[:0]
+		evalBuf = append(evalBuf, hidden)
+		remStart := (len(m.layers) / layerEvalChunk) * layerEvalChunk
+		for j := remStart; j < len(m.layers); j++ {
+			if layerCaches != nil && layerCaches[j] != nil {
+				evalBuf = append(evalBuf, layerCaches[j].InnerState()...)
+			}
+		}
+		if err := mlx.Eval(evalBuf...); err != nil {
+			panic(fmt.Errorf("qwen4moe: prefill chunk eval: %w", err))
+		}
+		return nil
+	}
+
+	// Only project the final token's hidden state through LMHead during prefill:
+	// avoids allocating a [B, L, 248320] logits tensor when decode only samples -1.
+	if L > 1 {
+		hs := hidden.Shape()
+		hidden = mlx.Slice(hidden, []int{0, L - 1, 0}, []int{B, L, hs[2]}, []int{1, 1, 1})
+	}
 	finalHidden := m.outputMix.Reduce(hidden, m.cfg)
-	logits := m.lmHead.Forward(finalHidden)
-	return logits, cache
+	return m.lmHead.Forward(finalHidden)
 }

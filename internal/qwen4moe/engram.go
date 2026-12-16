@@ -25,11 +25,12 @@ type PLE struct {
 	headModuli       []*mlx.Array
 	eosBoundary      *mlx.Array
 
-	shards    []*embeddingLayer
-	shardRows int64
+	shards        []*embeddingLayer
+	shardRows     int64
+	hostEmbedding *hostPLETable
 }
 
-func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string) (*PLE, error) {
+func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string, hostTable *hostPLETable) (*PLE, error) {
 	streamDim := int(cfg.HCCount * cfg.HiddenSize)
 	hidden := int(cfg.HiddenSize)
 
@@ -87,20 +88,25 @@ func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string) (*PLE, e
 		perHeadDim = hidden / numHeads
 	}
 
-	shards := make([]*embeddingLayer, cfg.SplitNGramParts)
+	var shards []*embeddingLayer
 	var shardRows int64
-	for i := 0; i < int(cfg.SplitNGramParts); i++ {
-		path := fmt.Sprintf("%s.ple_embedding.ngram_embedding.shard_%d", prefix, i)
-		emb, err := loadEmbedding(cfg, tensors, path, perHeadDim)
-		if err != nil {
-			return nil, err
+	if hostTable != nil {
+		shardRows = int64(hostTable.rows)
+	} else {
+		shards = make([]*embeddingLayer, cfg.SplitNGramParts)
+		for i := 0; i < int(cfg.SplitNGramParts); i++ {
+			path := fmt.Sprintf("%s.ple_embedding.ngram_embedding.shard_%d", prefix, i)
+			emb, err := loadEmbedding(cfg, tensors, path, perHeadDim)
+			if err != nil {
+				return nil, err
+			}
+			if i == 0 {
+				shardRows = int64(emb.numRows)
+			} else if int64(emb.numRows) != shardRows {
+				return nil, fmt.Errorf("%s has %d rows, want %d", path, emb.numRows, shardRows)
+			}
+			shards[i] = emb
 		}
-		if i == 0 {
-			shardRows = int64(emb.numRows)
-		} else if int64(emb.numRows) != shardRows {
-			return nil, fmt.Errorf("%s has %d rows, want %d", path, emb.numRows, shardRows)
-		}
-		shards[i] = emb
 	}
 
 	multScales := make([]*mlx.Array, cfg.NGramSize)
@@ -127,6 +133,7 @@ func loadPLE(cfg *Config, tensors map[string]*mlx.Array, prefix string) (*PLE, e
 		eosBoundary:      mustScalarInt64(cfg.EOSTokenID),
 		shards:           shards,
 		shardRows:        shardRows,
+		hostEmbedding:    hostTable,
 	}, nil
 }
 
@@ -165,6 +172,9 @@ func (p *PLE) hashes(inputIDs, history *mlx.Array, cfg *Config) (*mlx.Array, *ml
 }
 
 func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
+	if p.hostEmbedding != nil {
+		return p.hostEmbedding.lookup(globalIDs)
+	}
 	rows := mustScalarInt64(p.shardRows)
 	shardIDs := mlx.FloorDivide(globalIDs, rows)
 	localIDs := mlx.Remainder(globalIDs, rows)

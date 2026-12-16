@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"sync"
@@ -69,9 +70,25 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		return nil, err
 	}
 
-	lm, tok, err := mlxlm.Load(ctx, resolved.Path)
+	lm, tok, err := mlxlm.Load(ctx, resolved.Path, mlxlm.WithLazy(true))
 	if err != nil {
 		return nil, fmt.Errorf("mlx load %s (%s): %w", resolved.Ref, resolved.Path, err)
+	}
+	if dirLoader, ok := any(lm).(interface {
+		LoadWeightsFromDir(context.Context, string) error
+	}); ok {
+		if err := dirLoader.LoadWeightsFromDir(ctx, resolved.Path); err != nil {
+			if closer, ok := any(lm).(io.Closer); ok {
+				_ = closer.Close()
+			}
+			return nil, fmt.Errorf("mlx load weights %s (%s): %w", resolved.Ref, resolved.Path, err)
+		}
+	} else {
+		// Built-in model without selective directory loader: load normally.
+		lm, tok, err = mlxlm.Load(ctx, resolved.Path)
+		if err != nil {
+			return nil, fmt.Errorf("mlx load %s (%s): %w", resolved.Ref, resolved.Path, err)
+		}
 	}
 
 	maxTok := opts.DefaultMaxTok
@@ -115,6 +132,10 @@ func (e *Engine) Close() error {
 		_ = e.cache.Close()
 		e.cache = nil
 	}
+	if closer, ok := any(e.model).(io.Closer); ok {
+		_ = closer.Close()
+	}
+	e.model = nil
 	e.cachedTokens = nil
 	mlx.FlushFreeQueue()
 	mlx.ClearCache()

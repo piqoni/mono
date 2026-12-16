@@ -1,6 +1,11 @@
 package qwen4moe
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/tmc/mlx-go-lm/mlxlm/llm/models"
@@ -140,5 +145,77 @@ func TestShouldSkipTensor(t *testing.T) {
 	}
 	if shouldSkipTensor("lm_head.weight") {
 		t.Fatal("lm_head tensor should not be skipped")
+	}
+}
+
+func TestOpenHostPLETablesFromSafetensors(t *testing.T) {
+	cfg, err := parseConfig([]byte(sampleQwen4MoeConfigJSON))
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	// PLE layer 2 -> index 1; headCount = (3-1)*8 = 16; rowWidth = 2048/16 = 128.
+	// weightCols = 128/8 = 16 uint32 (64 bytes/row), scaleCols = 128/16 = 8 uint8 (8 bytes/row).
+	dir := t.TempDir()
+	const rows = 4
+	const wBytes = rows * 16 * 4
+	const sBytes = rows * 8
+	const gsBytes = 4
+
+	var indices []*safetensorsFileIndex
+	for shard := 0; shard < int(cfg.SplitNGramParts); shard++ {
+		base := "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" + string(rune('0'+shard))
+		hdrObj := map[string]any{
+			base + ".weight": map[string]any{
+				"dtype":        "U32",
+				"shape":        []int{rows, 16},
+				"data_offsets": []int{0, wBytes},
+			},
+			base + ".weight.scale": map[string]any{
+				"dtype":        "U8",
+				"shape":        []int{rows, 8},
+				"data_offsets": []int{wBytes, wBytes + sBytes},
+			},
+			base + ".weight.global_scale": map[string]any{
+				"dtype":        "F32",
+				"shape":        []int{1},
+				"data_offsets": []int{wBytes + sBytes, wBytes + sBytes + gsBytes},
+			},
+		}
+		hdrBytes, _ := json.Marshal(hdrObj)
+		blob := make([]byte, 8+len(hdrBytes)+wBytes+sBytes+gsBytes)
+		binary.LittleEndian.PutUint64(blob[:8], uint64(len(hdrBytes)))
+		copy(blob[8:], hdrBytes)
+		gsOff := 8 + len(hdrBytes) + wBytes + sBytes
+		binary.LittleEndian.PutUint32(blob[gsOff:], math.Float32bits(0.25))
+
+		p := filepath.Join(dir, "ple_shard_"+string(rune('0'+shard))+".safetensors")
+		if err := os.WriteFile(p, blob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		idx, err := readSafetensorsHeader(p)
+		if err != nil {
+			t.Fatalf("readSafetensorsHeader: %v", err)
+		}
+		indices = append(indices, idx)
+	}
+
+	tables, skipped, err := openHostPLETablesFromIndex(&cfg, indices, "model.language_model.")
+	if err != nil {
+		t.Fatalf("openHostPLETablesFromIndex: %v", err)
+	}
+	defer closeHostPLETables(tables)
+
+	tbl := tables["model.language_model.layers.1.ple"]
+	if tbl == nil {
+		t.Fatal("expected host PLE table for layer 1")
+	}
+	if tbl.rows != rows || len(tbl.shards) != int(cfg.SplitNGramParts) {
+		t.Fatalf("unexpected table dims: rows=%d shards=%d", tbl.rows, len(tbl.shards))
+	}
+	if !tbl.hasGlobalScale || tbl.shards[0].globalScale != 0.25 {
+		t.Fatalf("expected globalScale=0.25, got has=%v val=%v", tbl.hasGlobalScale, tbl.shards[0].globalScale)
+	}
+	if len(skipped) != int(cfg.SplitNGramParts)*3 {
+		t.Fatalf("expected %d skipped PLE tensors, got %d", int(cfg.SplitNGramParts)*3, len(skipped))
 	}
 }
